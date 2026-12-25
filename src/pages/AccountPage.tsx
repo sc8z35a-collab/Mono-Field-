@@ -7,7 +7,9 @@ import { Stars } from "../components/Stars";
 
 interface AccountPageProps {
   user: AuthUser | null;
-  googleConfigured: boolean;
+  authBusy: boolean;
+  authError: string;
+  needsStandaloneAuth: boolean;
   onNavigate: (path: string) => void;
   onGoogleLogin: () => void;
   onLogout: () => void;
@@ -20,7 +22,9 @@ type AccountTab = "wishlist" | "history" | "orders" | "points";
 
 export function AccountPage({
   user,
-  googleConfigured,
+  authBusy,
+  authError,
+  needsStandaloneAuth,
   onNavigate,
   onGoogleLogin,
   onLogout,
@@ -31,23 +35,6 @@ export function AccountPage({
   const [overview, setOverview] = useState<AccountOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState<AccountTab>("wishlist");
-  const [authNotice, setAuthNotice] = useState("");
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const notice = params.get("auth_notice");
-    if (notice === "google_unconfigured") {
-      setAuthNotice(
-        "Googleアカウント認証用の OAuth クライアント設定（GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET）の接続が完了次第、Googleアカウントでのサインインが有効になります。ログインなしでもそのままご購入いただけます。"
-      );
-    } else if (notice === "cancelled") {
-      setAuthNotice("Googleアカウントでのログインがキャンセルされました。");
-    } else if (notice === "auth_failed" || notice === "invalid_state") {
-      setAuthNotice("Google認証の検証を完了できませんでした。お手数ですが再度お試しください。");
-    } else {
-      setAuthNotice("");
-    }
-  }, []);
 
   const loadOverview = async () => {
     if (!user) {
@@ -79,6 +66,8 @@ export function AccountPage({
     loadOverview();
   };
 
+  const standaloneUrl = typeof window !== "undefined" ? window.location.href : "https://mono-field.pages.dev/account";
+
   return (
     <div className="container" style={{ paddingBottom: "4.5rem" }}>
       <nav className="breadcrumb" aria-label="パンくずリスト">
@@ -91,9 +80,21 @@ export function AccountPage({
         </span>
       </nav>
 
-      {authNotice && (
-        <div className="alert-box" style={{ marginBottom: "1.5rem" }} role="status">
-          {authNotice}
+      {authError && !user && (
+        <div className="alert-box error" style={{ marginBottom: "1.5rem" }} role="alert">
+          <div>{authError}</div>
+          {needsStandaloneAuth && (
+            <div style={{ marginTop: "0.75rem" }}>
+              <a
+                href={standaloneUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-secondary btn-sm"
+              >
+                新しいブラウザタブで開いてログインする
+              </a>
+            </div>
+          )}
         </div>
       )}
 
@@ -108,8 +109,8 @@ export function AccountPage({
           </p>
 
           <ul style={{ margin: "0 0 1.5rem", paddingLeft: "1.25rem", fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.9 }}>
-            <li><strong>欲しいものリスト（♥）</strong>：気になる製品を保存し、いつでも比較・購入可能</li>
-            <li><strong>閲覧履歴</strong>：最近チェックした製品を日時順に表示</li>
+            <li><strong>欲しいものリスト（♥）</strong>：気になる商品を保存し、いつでも比較・購入可能</li>
+            <li><strong>閲覧履歴</strong>：最近チェックした商品を日時順に表示</li>
             <li><strong>購入履歴・適格領収書</strong>：過去のご注文内容・インボイス領収書を一元管理</li>
             <li><strong>Mono FIELDポイント</strong>：お買い物50円（税込）につき1ポイントを自動加算・管理</li>
           </ul>
@@ -118,6 +119,7 @@ export function AccountPage({
             type="button"
             id="account-google-signin-btn"
             className="btn btn-primary btn-block"
+            disabled={authBusy}
             onClick={onGoogleLogin}
             style={{ gap: "0.65rem" }}
           >
@@ -127,14 +129,8 @@ export function AccountPage({
               <path fill="#fff" d="M6.35 13.86A5.99 5.99 0 0 1 6.03 12c0-.65.11-1.28.32-1.86V7.57H3.04A10 10 0 0 0 2 12c0 1.61.39 3.14 1.04 4.43l3.31-2.57z" />
               <path fill="#fff" d="M12 5.97c1.47 0 2.79.5 3.83 1.5l2.87-2.87C16.95 2.97 14.7 2 12 2a10 10 0 0 0-8.96 5.57l3.31 2.57C7.14 7.75 9.37 5.97 12 5.97z" />
             </svg>
-            Googleアカウントでログインする
+            {authBusy ? "Google認証画面を開いています..." : "Googleアカウントでログインする"}
           </button>
-
-          {!googleConfigured && (
-            <p style={{ margin: "0.9rem 0 0", fontSize: "12px", color: "var(--ink-muted)" }}>
-              ※OAuthリダイレクトURI：<span className="mono">{window.location.origin}/api/auth/google/callback</span>
-            </p>
-          )}
 
           <div style={{ marginTop: "1.5rem", paddingTop: "1.1rem", borderTop: "1px solid var(--border-hairline)", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => onNavigate("/")}>
@@ -233,7 +229,6 @@ export function AccountPage({
             <p style={{ padding: "2rem 0", color: "var(--ink-muted)" }}>アカウント連携データを読み込んでいます...</p>
           ) : (
             <>
-              {/* Tab 1: Wishlist */}
               {tab === "wishlist" && (
                 <div>
                   {overview && overview.wishlist.length > 0 ? (
@@ -244,7 +239,7 @@ export function AccountPage({
                           <article key={p.id} className="product-card">
                             <div className="product-card-media" onClick={() => onNavigate(`/products/${p.id}`)}>
                               <img src={p.imageUrl} alt={p.name} />
-                              <span className="product-card-sku">{p.sku}</span>
+                              <span className="product-card-sku">{p.brand || p.sku}</span>
                               <button
                                 type="button"
                                 className="wishlist-heart-btn active"
@@ -295,13 +290,12 @@ export function AccountPage({
                     </div>
                   ) : (
                     <div className="checkout-card" style={{ color: "var(--ink-muted)" }}>
-                      欲しいものリストに登録された製品はまだありません。製品カードのハートボタン（♡）を押すとGoogleアカウントに保存されます。
+                      欲しいものリストに登録された商品はまだありません。商品カードのハートボタン（♡）を押すとGoogleアカウントに保存されます。
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Tab 2: Browsing History */}
               {tab === "history" && (
                 <div>
                   {overview && overview.browsingHistory.length > 0 ? (
@@ -318,7 +312,7 @@ export function AccountPage({
                             <article key={p.id} className="product-card">
                               <div className="product-card-media" onClick={() => onNavigate(`/products/${p.id}`)}>
                                 <img src={p.imageUrl} alt={p.name} />
-                                <span className="product-card-sku">{p.sku}</span>
+                                <span className="product-card-sku">{p.brand || p.sku}</span>
                               </div>
                               <div className="product-card-body">
                                 <div className="mono" style={{ fontSize: "11.5px", color: "var(--ink-muted)" }}>
@@ -357,13 +351,12 @@ export function AccountPage({
                     </>
                   ) : (
                     <div className="checkout-card" style={{ color: "var(--ink-muted)" }}>
-                      まだ閲覧履歴がありません。製品ページを開くと自動的にGoogleアカウントへ記録されます。
+                      まだ閲覧履歴がありません。商品ページを開くと自動的にGoogleアカウントへ記録されます。
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Tab 3: Order History */}
               {tab === "orders" && (
                 <div>
                   {overview && overview.orders.length > 0 ? (
@@ -380,7 +373,6 @@ export function AccountPage({
                 </div>
               )}
 
-              {/* Tab 4: Point Transactions */}
               {tab === "points" && (
                 <div className="table-wrapper" tabIndex={0} role="region" aria-label="ポイント履歴">
                   <table className="data-table">

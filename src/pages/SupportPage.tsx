@@ -8,12 +8,12 @@ interface SupportPageProps {
 
 const INQUIRY_CATEGORIES = [
   "ご注文・配送状況の確認",
-  "返品・サイズ交換・初期不良のご相談",
-  "2年間保証・有償修理・交換パーツについて",
-  "製品仕様・在庫・再入荷時期について",
+  "返品・交換・初期不良のご相談",
+  "1年間店舗保証・動作不良・付属品について",
+  "商品仕様・互換性（PSE / 技適 / 対応規格）・再入荷について",
   "お支払い（クレカ・PayPay・銀行振込・コンビニ）・ポイント・領収書について",
   "Googleログイン・マイページ・欲しいものリストについて",
-  "法人導入・卸売・取材のご依頼",
+  "法人大口調達（6点以上）・卸売・取材のご依頼",
   "個人情報開示請求・その他のお問い合わせ",
 ];
 
@@ -21,7 +21,7 @@ const HELP_TOPICS = [
   {
     code: "01 / SHIPPING",
     title: "送料・当日出荷・配送追跡",
-    desc: "税込3,000円以上で全国送料無料。平日14時迄の決済完了分は千葉センターより当日出荷。",
+    desc: "税込3,000円以上で全国送料無料。平日14時迄の決済完了分は千葉湾岸センターより当日出荷。",
     actionLabel: "配送・送料ガイドを見る",
     path: "/legal/shipping",
   },
@@ -40,9 +40,9 @@ const HELP_TOPICS = [
     path: "/",
   },
   {
-    code: "04 / RETURNS & REPAIR",
-    title: "30日間返品交換・2年間品質保証",
-    desc: "未使用品30日以内返品可。初期不良は当社送料負担で交換。保証後も国内工房で有償修理。",
+    code: "04 / RETURNS & WARRANTY",
+    title: "30日間未使用返品・1年間店舗保証",
+    desc: "未開封・未使用品は到着後30日以内返品可。初期不良は当社送料負担で即時交換。",
     actionLabel: "返品・保証ポリシーを見る",
     path: "/legal/returns",
   },
@@ -56,7 +56,7 @@ const HELP_TOPICS = [
   {
     code: "06 / LEGAL & CORPORATE",
     title: "特定商取引法・インボイス・会社概要",
-    desc: "登録番号 T8011001154829。本社・青葉台ショールーム・振込先口座および各種規約を公開。",
+    desc: "登録番号 T8011001154829。渋谷本社・千葉物流拠点・振込先口座および各種規約を公開。",
     actionLabel: "特定商取引法表記を見る",
     path: "/legal/tokushoho",
   },
@@ -148,7 +148,7 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
           ヘルプセンター・お客様サポート
         </h1>
         <p style={{ maxWidth: "68ch", color: "var(--ink-secondary)", fontSize: "14px", lineHeight: 1.85 }}>
-          Mono FIELDでは外部コールセンターに委託せず、東京・青葉台オフィスの自社専任オペレーターがすべてのご相談に直接対応しております。ご利用方法の確認から、配送・返品・2年間保証修理・適格領収書まで下記よりご案内いたします。
+          Mono FIELDでは外部コールセンターに委託せず、東京・渋谷本社の自社専任オペレーターがすべてのご相談に直接対応しております。商品仕様・対応規格の確認から、配送・返品・1年間店舗保証・適格領収書まで下記よりご案内いたします。
         </p>
       </header>
 
@@ -185,7 +185,7 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
       <section className="desk-grid" aria-label="お問い合わせ窓口一覧">
         <div className="desk-card">
           <span className="eyebrow">OPERATOR PHONE DESK</span>
-          <h2>お電話窓口（自社オペレーター直通）</h2>
+          <h2>お電話窓口（渋谷本社オペレーター直通）</h2>
           <div className="desk-phone">{COMPANY.contact.supportPhone}</div>
           <div style={{ marginBottom: "0.45rem" }}>
             <span
@@ -211,7 +211,7 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
 
         <div className="desk-card">
           <span className="eyebrow">EMAIL &amp; CORPORATE DESK</span>
-          <h2>メール・法人・取材窓口</h2>
+          <h2>メール・法人大口調達窓口</h2>
           <div className="mono" style={{ fontSize: "15px", fontWeight: 600, margin: "0.55rem 0 0.35rem" }}>
             {COMPANY.contact.supportEmail}
           </div>
@@ -219,15 +219,15 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
             24時間受付・原則 1営業日以内に担当オペレーターより返信いたします。
           </p>
           <div style={{ fontSize: "12px", color: "var(--ink-muted)", borderTop: "1px solid var(--bg-stone)", paddingTop: "0.55rem", lineHeight: 1.7 }}>
-            法人・6点以上大量注文・取材：<span className="mono">{COMPANY.contact.corporatePhone}</span> ／ {COMPANY.contact.pressEmail}
+            法人・6点以上大量注文・取材：<span className="mono">{COMPANY.contact.corporatePhone}</span> ／ {COMPANY.contact.corporateEmail}
             <br />
             個人情報相談窓口：{COMPANY.contact.privacyEmail}
           </div>
         </div>
 
         <div className="desk-card">
-          <span className="eyebrow">REPAIR &amp; RETURNS CENTER</span>
-          <h2>返品・2年保証修理 返送先</h2>
+          <span className="eyebrow">RETURNS &amp; QC CENTER</span>
+          <h2>返品・初期不良・保証交換 返送先</h2>
           <p style={{ margin: "0.45rem 0", fontSize: "13px", fontWeight: 600 }}>
             {COMPANY.fulfillment.name}
           </p>
@@ -242,11 +242,11 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
         </div>
       </section>
 
-      {/* Step-by-Step Return & 2-Year Warranty Repair Process */}
+      {/* Step-by-Step Return & Warranty Process */}
       <section style={{ marginBottom: "3.25rem" }} aria-labelledby="repair-flow-heading">
-        <div className="eyebrow">RETURN &amp; REPAIR FLOW</div>
+        <div className="eyebrow">RETURN &amp; WARRANTY FLOW</div>
         <h2 id="repair-flow-heading" className="section-title" style={{ marginBottom: "1rem" }}>
-          返品・交換・2年間保証修理のお手続き手順
+          返品・初期不良交換・1年間保証のお手続き手順
         </h2>
         <div className="desk-grid" style={{ marginBottom: 0 }}>
           <div className="desk-card">
@@ -258,16 +258,16 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
           </div>
           <div className="desk-card">
             <span className="mono" style={{ fontSize: "11.5px", color: "var(--accent-moss)", fontWeight: 600 }}>STEP 02</span>
-            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>千葉リペアセンターへ発送</h3>
+            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>千葉検品センターへ発送</h3>
             <p style={{ margin: 0, fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-              ご案内した受付番号をメモにご記入のうえ同梱し、千葉湾岸リペアセンターへご発送ください（初期不良・2年保証対象は着払い／お客様都合返品は元払い）。
+              ご案内した受付番号をメモにご記入のうえ同梱し、千葉湾岸フルフィルメント＆検品センターへご発送ください（初期不良・1年保証対象は着払い／お客様都合返品は元払い）。
             </p>
           </div>
           <div className="desk-card">
             <span className="mono" style={{ fontSize: "11.5px", color: "var(--accent-moss)", fontWeight: 600 }}>STEP 03</span>
-            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>検品・交換・返金・工房修理</h3>
+            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>検品・良品交換・返金</h3>
             <p style={{ margin: 0, fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-              到着後2営業日以内に検品結果をご連絡します。返品は5営業日以内に返金処理、修理品は国内提携工房（豊岡・燕・諏訪・かほく）にて修復し返送いたします。
+              到着後2営業日以内に動作確認・検品結果をご連絡します。初期不良・保証対象は新品または同等良品を速やかに再発送し、返品は5営業日以内に返金処理いたします。
             </p>
           </div>
         </div>
@@ -290,7 +290,7 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
               id="faq-search-input"
               type="search"
               className="toolbar-input"
-              placeholder="送料、ポイント、返品、領収書..."
+              placeholder="送料、ポイント、PSE、返品、領収書..."
               value={faqSearch}
               onChange={(e) => setFaqSearch(e.target.value)}
             />
@@ -434,7 +434,7 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
                   <label htmlFor="inq-message">
                     お問い合わせ内容 <span className="req-badge">必須</span>
                   </label>
-                  <span id="inq-msg-hint" className="field-hint">製品型番や状況の詳細をご記入いただくとスムーズにご案内できます</span>
+                  <span id="inq-msg-hint" className="field-hint">商品名・型番や状況の詳細をご記入いただくとスムーズにご案内できます</span>
                   <textarea
                     id="inq-message"
                     required

@@ -13,41 +13,45 @@ export function CompanyPage({ onNavigate }: CompanyPageProps) {
         </button>
         <span aria-hidden="true">/</span>
         <span aria-current="page" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
-          会社概要・青葉台ショールーム
+          会社概要・運営体制
         </span>
       </nav>
 
       <header style={{ marginBottom: "2.5rem" }}>
-        <div className="eyebrow">CORPORATE PROFILE</div>
+        <div className="eyebrow">CORPORATE PROFILE — ONLINE EC RETAILER</div>
         <h1 className="section-title" style={{ fontSize: "clamp(1.7rem, 2.8vw, 2.35rem)" }}>
           会社概要・運営体制
         </h1>
-        <p style={{ maxWidth: "68ch", color: "var(--ink-secondary)", fontSize: "14.5px", lineHeight: 1.9 }}>
-          株式会社Mono FIELDは、2023年に東京・目黒区青葉台で創業したハードウェアおよびライフスタイルプロダクト企業です。国内各地の専門工場と直接パートナーシップを結び、流行に消費されない定番の道具を適正価格で届け、修理しながら長く使い続けられる仕組みを構築しています。
+        <p style={{ maxWidth: "70ch", color: "var(--ink-secondary)", fontSize: "14.5px", lineHeight: 1.9 }}>
+          株式会社Mono FIELDは、2023年に東京・渋谷区で設立されたオンライン専門のセレクトEC企業です。オーディオ・GaN充電器・次世代半固体モバイルバッテリー・記録メディア・シングルボードコンピュータから日々のキッチン・生活雑貨まで、全35品目の定番製品を国内検品・法令適合確認のうえ適正価格でお届けしています。
         </p>
       </header>
 
-      {/* Showroom Photo & Details */}
-      <section className="showroom-split" style={{ marginBottom: "3.25rem" }}>
-        <div className="showroom-split-img">
-          <img
-            src="/images/atelier-studio.jpg"
-            alt="株式会社Mono FIELD 青葉台デザインスタジオおよび直営ショールーム"
-          />
-        </div>
-        <div className="showroom-split-content">
-          <div className="eyebrow">HEADQUARTERS &amp; SHOWROOM</div>
-          <h2 style={{ margin: 0, fontFamily: "var(--font-serif)", fontSize: "22px", fontWeight: 500 }}>
-            {COMPANY.showroom.name}
-          </h2>
-          <p style={{ margin: 0, fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.85 }}>
-            1階は一般のお客様向けショールーム、4階はプロダクト設計・品質検証・カスタマーサポート部門のオフィスとして機能しています。店頭では全5製品のお試し・サイズ試着のほか、修理品のお持ち込み受付も承ります。
+      {/* Dual Office & Fulfillment Overview Cards */}
+      <section className="desk-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", marginBottom: "3rem" }}>
+        <div className="desk-card">
+          <div className="eyebrow">TOKYO HEADQUARTERS</div>
+          <h2 style={{ margin: "0.3rem 0 0.6rem", fontSize: "18px" }}>渋谷本社・オペレーションオフィス</h2>
+          <p style={{ margin: "0 0 0.8rem", fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.8 }}>
+            商品企画・仕入交渉・実機品質評価・ECサイト運営および自社オペレーターによるカスタマーサポートの統括拠点です。
           </p>
           <div style={{ fontSize: "13px", lineHeight: 1.85, color: "var(--ink-secondary)" }}>
-            <div><strong>住所：</strong>{COMPANY.showroom.postal} {COMPANY.showroom.address}</div>
-            <div><strong>最寄駅：</strong>{COMPANY.hq.access}</div>
-            <div><strong>営業時間：</strong>{COMPANY.showroom.hours}</div>
-            <div><strong>代表電話：</strong><span className="mono">{COMPANY.contact.supportPhone}</span></div>
+            <div><strong>所在地：</strong>{COMPANY.hq.postal} {COMPANY.hq.address}</div>
+            <div><strong>アクセス：</strong>{COMPANY.hq.access}</div>
+            <div><strong>代表・CS電話：</strong><span className="mono">{COMPANY.contact.supportPhone}</span>（{COMPANY.contact.supportHours}）</div>
+          </div>
+        </div>
+
+        <div className="desk-card">
+          <div className="eyebrow">FULFILLMENT &amp; QC CENTER</div>
+          <h2 style={{ margin: "0.3rem 0 0.6rem", fontSize: "18px" }}>{COMPANY.fulfillment.name}</h2>
+          <p style={{ margin: "0 0 0.8rem", fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.8 }}>
+            全35品目の在庫保管、入荷時のPSE・技適表示検品、平日14時締切の当日出荷、および返品・交換品の検査を一元管理しています。
+          </p>
+          <div style={{ fontSize: "13px", lineHeight: 1.85, color: "var(--ink-secondary)" }}>
+            <div><strong>所在地：</strong>{COMPANY.fulfillment.postal} {COMPANY.fulfillment.address}</div>
+            <div><strong>配送提携：</strong>ヤマト運輸 宅急便（全国発送・税込3,000円以上送料無料）</div>
+            <div><strong>返品・法人窓口：</strong><span className="mono">{COMPANY.contact.corporatePhone}</span> ／ {COMPANY.contact.corporateEmail}</div>
           </div>
         </div>
       </section>
@@ -96,29 +100,22 @@ export function CompanyPage({ onNavigate }: CompanyPageProps) {
                 <th>事業内容</th>
                 <td>
                   <ul style={{ margin: 0, paddingLeft: "1.2rem" }}>
-                    <li>バッグ・金属製日用品・照明器具・アウトドアウェア等の企画、工業設計および製造販売</li>
-                    <li>公式オンラインストア「Mono FIELD」および直営ショールーム「AOBADAI STUDIO」の運営</li>
-                    <li>自社製品の2年間品質保証、消耗パーツ供給および有償リペア事業の運営</li>
-                    <li>法人・建築設計事務所向けプロダクト導入および別注企画</li>
+                    <li>家電・オーディオ・電源機器・PC周辺機器・記録メディアおよび生活日用品のオンライン小売（総合セレクトEC「Mono FIELD」の企画・運営）</li>
+                    <li>国内外メーカーおよび専門ブランド（MIZUNO、TBell、Phece / PHECE、NOZIA、ADRAC、MOMEN、MZIT / MIZT、Raspberry Pi、CLOKEN、AMIGLES、MIDOT、SHERA 等）の正規仕入・輸入販売</li>
+                    <li>電気用品安全法（PSE）・電波法（技適）適合確認、出荷前品質検品および1年間国内店舗保証サポートの運営</li>
+                    <li>法人・教育機関・オフィス向けIT周辺機器および日用品備品の大口調達・適格請求書対応販売</li>
                   </ul>
                 </td>
               </tr>
               <tr>
-                <th>本社・デザインスタジオ</th>
+                <th>本社所在地</th>
                 <td>
                   {COMPANY.hq.postal} {COMPANY.hq.address}
                   <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>{COMPANY.hq.access}</div>
                 </td>
               </tr>
               <tr>
-                <th>直営ショールーム</th>
-                <td>
-                  {COMPANY.showroom.name}（{COMPANY.showroom.postal} {COMPANY.showroom.address}）
-                  <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>{COMPANY.showroom.hours}</div>
-                </td>
-              </tr>
-              <tr>
-                <th>物流・リペア拠点</th>
+                <th>物流・検品・返品拠点</th>
                 <td>
                   {COMPANY.fulfillment.name}
                   <br />
@@ -131,7 +128,7 @@ export function CompanyPage({ onNavigate }: CompanyPageProps) {
                 <td>
                   カスタマーサポート直通：<span className="mono">{COMPANY.contact.supportPhone}</span>（{COMPANY.contact.supportHours}）
                   <br />
-                  法人・取材・卸売窓口：<span className="mono">{COMPANY.contact.corporatePhone}</span> ／ {COMPANY.contact.pressEmail}
+                  法人調達・卸売・取材窓口：<span className="mono">{COMPANY.contact.corporatePhone}</span> ／ {COMPANY.contact.corporateEmail}
                   <br />
                   カスタマーサポートメール：{COMPANY.contact.supportEmail}
                 </td>
@@ -153,7 +150,7 @@ export function CompanyPage({ onNavigate }: CompanyPageProps) {
               </tr>
               <tr>
                 <th>許認可・安全届出</th>
-                <td>電気用品安全法（PSE）製造・輸入事業届出済（関東経済産業局）</td>
+                <td>電気用品安全法（PSE）輸入事業届出済（関東経済産業局） ／ 無線機器取扱における電波法技術基準適合証明（技適）確認体制運用</td>
               </tr>
             </tbody>
           </table>
@@ -164,7 +161,7 @@ export function CompanyPage({ onNavigate }: CompanyPageProps) {
       <section style={{ marginBottom: "3.25rem" }}>
         <h2 style={{ fontSize: "18px", fontWeight: 600, marginBottom: "0.4rem" }}>経営陣・ガバナンス体制</h2>
         <p style={{ fontSize: "13.5px", color: "var(--ink-muted)", margin: 0 }}>
-          工業設計・国内サプライチェーン・消費者法務それぞれの専門領域を持つメンバーが運営を担っています。
+          ECマーチャンダイジング・国内物流品質保証・消費者法務それぞれの専門領域を持つ経営メンバーが運営を担っています。
         </p>
         <div className="exec-grid">
           {COMPANY.executives.map((ex) => (
@@ -179,15 +176,15 @@ export function CompanyPage({ onNavigate }: CompanyPageProps) {
         </div>
       </section>
 
-      {/* Domestic Manufacturing Partners */}
+      {/* Authorized Brand Portfolio */}
       <section style={{ marginBottom: "3.25rem" }}>
-        <h2 style={{ fontSize: "18px", fontWeight: 600, marginBottom: "1rem" }}>国内主要協力工場・産地パートナー</h2>
+        <h2 style={{ fontSize: "18px", fontWeight: 600, marginBottom: "1rem" }}>主要取扱ブランド・カテゴリー構成</h2>
         <div className="craft-grid">
-          {COMPANY.partners.map((p) => (
-            <div key={p.region} className="craft-card">
-              <span className="craft-region">{p.region}</span>
-              <h3>{p.craft}</h3>
-              <p>{p.detail}</p>
+          {COMPANY.authorizedBrands.map((b) => (
+            <div key={b.group} className="craft-card">
+              <span className="craft-region">{b.group}</span>
+              <h3>{b.brands}</h3>
+              <p>{b.summary}</p>
             </div>
           ))}
         </div>

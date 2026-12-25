@@ -22,7 +22,6 @@ interface ProductDetailPageProps {
 }
 
 const REVIEWS_PER_PAGE = 10;
-const MAX_PURCHASE_QTY = 5;
 
 export function ProductDetailPage({
   productId,
@@ -40,6 +39,7 @@ export function ProductDetailPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
+  const [activeImageIdx, setActiveImageIdx] = useState(0);
   const [selectedVariantCode, setSelectedVariantCode] = useState("");
   const [qty, setQty] = useState(1);
 
@@ -70,8 +70,9 @@ export function ProductDetailPage({
       setDistribution(data.distribution);
       setReviews(data.reviews);
       setSelectedVariantCode(data.product.variants[0]?.code || "");
+      setActiveImageIdx(0);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "製品情報の取得に失敗しました。");
+      setError(err instanceof Error ? err.message : "商品情報の取得に失敗しました。");
     } finally {
       setLoading(false);
     }
@@ -82,10 +83,10 @@ export function ProductDetailPage({
     setCurrentPage(1);
     setShowAllReviews(false);
     setQty(1);
+    setActiveImageIdx(0);
     loadDetail();
   }, [productId]);
 
-  // Record browsing history to Google account in D1 when authenticated
   useEffect(() => {
     if (isAuthenticated && productId) {
       recordBrowsingHistoryApi(productId);
@@ -121,6 +122,14 @@ export function ProductDetailPage({
 
   const selectedVariant =
     product?.variants.find((v) => v.code === selectedVariantCode) || product?.variants[0];
+
+  const galleryImages = useMemo(() => {
+    if (!product) return [];
+    if (product.images && product.images.length > 0) return product.images;
+    return [{ url: product.imageUrl, label: "メイン" }];
+  }, [product]);
+
+  const activeImage = galleryImages[activeImageIdx] || galleryImages[0];
 
   const handleHelpful = async (reviewId: number) => {
     if (helpfulClicked.has(reviewId)) return;
@@ -174,7 +183,7 @@ export function ProductDetailPage({
   if (loading) {
     return (
       <div className="container" style={{ padding: "5rem 0", textAlign: "center", color: "var(--ink-muted)" }}>
-        製品詳細とレビューを読み込んでいます...
+        商品詳細とレビューを読み込んでいます...
       </div>
     );
   }
@@ -182,7 +191,7 @@ export function ProductDetailPage({
   if (error || !product || !selectedVariant) {
     return (
       <div className="container" style={{ padding: "4rem 0" }}>
-        <div className="alert-box error">{error || "製品が見つかりませんでした。"}</div>
+        <div className="alert-box error">{error || "商品が見つかりませんでした。"}</div>
         <button type="button" className="btn btn-secondary" style={{ marginTop: "1rem" }} onClick={() => onNavigate("/")}>
           ストアトップへ戻る
         </button>
@@ -206,7 +215,7 @@ export function ProductDetailPage({
         <span>{product.category}</span>
         <span aria-hidden="true">/</span>
         <span aria-current="page" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
-          {product.sku} {product.name}
+          {product.name}
         </span>
       </nav>
 
@@ -214,12 +223,38 @@ export function ProductDetailPage({
       <div className="pdp-grid">
         <div className="pdp-gallery">
           <div className="pdp-main-img">
-            <img src={product.imageUrl} alt={product.name} />
+            {activeImage && (
+              <img src={activeImage.url} alt={`${product.name}（${activeImage.label}）`} />
+            )}
+            {galleryImages.length > 1 && (
+              <span className="pdp-img-badge">
+                {activeImageIdx + 1} / {galleryImages.length}：{activeImage?.label}
+              </span>
+            )}
           </div>
+
+          {galleryImages.length > 1 && (
+            <div className="pdp-thumbs" role="group" aria-label="商品画像の切り替え">
+              {galleryImages.map((img, idx) => (
+                <button
+                  key={img.url}
+                  type="button"
+                  className={`pdp-thumb-btn ${idx === activeImageIdx ? "active" : ""}`}
+                  aria-pressed={idx === activeImageIdx}
+                  onClick={() => setActiveImageIdx(idx)}
+                >
+                  <img src={img.url} alt={`${product.name} ${img.label}`} />
+                  <span>{img.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="pdp-design-quote">
-            <h2>DESIGN NOTE — 設計思想</h2>
+            <h2>BUYER SELECTION NOTE — バイヤー選定理由</h2>
             <p>{product.designNote}</p>
           </div>
+
           {product.included.length > 0 && (
             <div className="pdp-design-quote">
               <h2>IN THE BOX — 同梱内容</h2>
@@ -235,6 +270,8 @@ export function ProductDetailPage({
         <div className="pdp-info">
           <div>
             <div className="pdp-meta-line">
+              {product.brand && <strong style={{ color: "var(--ink-primary)" }}>{product.brand}</strong>}
+              {product.brand && <span>／</span>}
               <span>{product.sku}</span>
               <span>／</span>
               <span>{product.category}</span>
@@ -274,7 +311,7 @@ export function ProductDetailPage({
           <div className="pdp-price-block" style={{ flexWrap: "wrap", justifyContent: "space-between" }}>
             <div style={{ display: "flex", alignItems: "baseline", gap: "0.6rem" }}>
               <span className="pdp-price">{formatYen(product.price)}</span>
-              <span style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>税込（定価）</span>
+              <span style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>税込</span>
             </div>
             <span className="points-chip">
               +{pointsForSelection.toLocaleString("ja-JP")} pt 付与（50円で1pt）
@@ -288,7 +325,7 @@ export function ProductDetailPage({
           {/* Variant Selector + Stock (<100 display rule) */}
           <div className="pdp-variant-group">
             <label>
-              カラー・サイズ仕様：<span style={{ fontWeight: 400 }}>{selectedVariant.label}</span>
+              仕様・モデル：<span style={{ fontWeight: 400 }}>{selectedVariant.label}</span>
               <span
                 className="mono"
                 style={{
@@ -300,7 +337,7 @@ export function ProductDetailPage({
               >
                 {showExactStock
                   ? isLowStock
-                    ? `残りわずか（製品合計 残り ${product.stock}点）`
+                    ? `残りわずか（残り ${product.stock}点）`
                     : `残り在庫 ${product.stock}点`
                   : "在庫あり"}
               </span>
@@ -397,7 +434,7 @@ export function ProductDetailPage({
           {/* Care & Warranty Accordions */}
           <div className="accordion" aria-label="お手入れ・配送・保証詳細">
             <details>
-              <summary>お手入れ方法・取り扱い上の注意</summary>
+              <summary>ご使用上・お手入れ上の注意</summary>
               <div className="accordion-body">
                 <ul>
                   {product.care.map((item) => (
@@ -407,13 +444,13 @@ export function ProductDetailPage({
               </div>
             </details>
             <details>
-              <summary>配送・送料・返品および2年間製品保証について</summary>
+              <summary>配送・送料・返品および1年間店舗保証について</summary>
               <div className="accordion-body">
                 <p style={{ margin: "0 0 0.5rem" }}>
-                  ヤマト運輸宅急便にて千葉湾岸フルフィルメントセンターより出荷いたします（税込 ¥3,000以上で全国送料無料／未満は全国一律 ¥660・沖縄離島 ¥1,320）。
+                  ヤマト運輸宅急便にて千葉湾岸フルフィルメント＆検品センターより出荷いたします（税込 ¥3,000以上で全国送料無料／未満は全国一律 ¥660・沖縄離島 ¥1,320）。
                 </p>
                 <p style={{ margin: 0 }}>
-                  未使用品は到着後30日以内の返品・サイズ交換に対応しております。また、通常使用における構造不良はお買い上げ日より2年間無償修理いたします。お電話でのご相談は{" "}
+                  未開封・未使用品は到着後30日以内の返品に対応しております（消耗品を除く）。初期不良（14日以内）は当社送料負担で即時交換いたします。電気機器・オーディオ・PC周辺機器には1年間の国内店舗保証が付帯します。ご相談は{" "}
                   <span className="mono">{COMPANY.contact.supportPhone}</span>（平日10〜18時）までご連絡ください。
                 </p>
               </div>
@@ -422,17 +459,17 @@ export function ProductDetailPage({
         </div>
       </div>
 
-      {/* Detailed Engineering & Material Highlights */}
+      {/* Detailed Feature Highlights */}
       {product.features.length > 0 && (
         <section className="pdp-features-section" aria-labelledby="pdp-features-heading">
-          <div className="eyebrow">ENGINEERING &amp; MATERIAL DETAIL</div>
+          <div className="eyebrow">PRODUCT HIGHLIGHTS</div>
           <h2 id="pdp-features-heading" className="section-title">
-            設計・素材・製造工程の詳細
+            主な特長・選定ポイント
           </h2>
           <div className="pdp-features-grid">
             {product.features.map((feat, idx) => (
               <div key={feat.title} className="pdp-feature-card">
-                <span className="pdp-feature-num">DETAIL 0{idx + 1}</span>
+                <span className="pdp-feature-num">POINT 0{idx + 1}</span>
                 <h3>{feat.title}</h3>
                 <p>{feat.detail}</p>
               </div>
@@ -461,7 +498,7 @@ export function ProductDetailPage({
             className="btn btn-secondary btn-sm"
             onClick={() => setWriteOpen((prev) => !prev)}
           >
-            {writeOpen ? "投稿フォームを閉じる" : "この製品のレビューを投稿する"}
+            {writeOpen ? "投稿フォームを閉じる" : "この商品のレビューを投稿する"}
           </button>
         </div>
 

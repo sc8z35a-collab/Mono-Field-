@@ -5,6 +5,11 @@ export interface ProductVariant {
   stock: number;
 }
 
+export interface ProductImage {
+  url: string;
+  label: string;
+}
+
 export interface ProductSpec {
   label: string;
   value: string;
@@ -18,6 +23,7 @@ export interface ProductFeature {
 export interface Product {
   id: string;
   sku: string;
+  brand: string;
   name: string;
   englishName: string;
   category: string;
@@ -25,6 +31,7 @@ export interface Product {
   releaseDate: string;
   stock: number;
   imageUrl: string;
+  images: ProductImage[];
   shortDescription: string;
   description: string;
   designNote: string;

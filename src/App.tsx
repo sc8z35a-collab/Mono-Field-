@@ -7,9 +7,12 @@ import { Header } from "./components/Header";
 import {
   fetchAuthMe,
   fetchProducts,
-  logoutAccount,
   toggleWishlistApi,
 } from "./lib/api";
+import {
+  signInWithGoogleFirebase,
+  signOutGoogleFirebase,
+} from "./lib/firebaseAuth";
 import { initModernWebEnhancements } from "./lib/formA11y";
 import { AccountPage } from "./pages/AccountPage";
 import { CompanyPage } from "./pages/CompanyPage";
@@ -27,7 +30,7 @@ import type {
   ProductVariant,
 } from "./types";
 
-const CART_STORAGE_KEY = "monofield_cart_v1";
+const CART_STORAGE_KEY = "monofield_cart_v2";
 const COUPONS_STORAGE_KEY = "monofield_coupons_v1";
 const RECENT_ORDERS_KEY = "monofield_recent_orders_v1";
 const COOKIE_PREFS_KEY = "monofield_cookie_prefs_v1";
@@ -48,10 +51,12 @@ export function App() {
   const [products, setProducts] = useState<Product[]>([]);
   const [loadingProducts, setLoadingProducts] = useState(true);
 
-  // Google Auth & Account State
+  // Google Auth (Firebase Auth -> D1 Session) & Account State
   const [user, setUser] = useState<AuthUser | null>(null);
   const [wishlistIds, setWishlistIds] = useState<string[]>([]);
-  const [googleConfigured, setGoogleConfigured] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [needsStandaloneAuth, setNeedsStandaloneAuth] = useState(false);
   const [serverFirstEligible, setServerFirstEligible] = useState(true);
   const [localFirstUsed, setLocalFirstUsed] = useState<boolean>(() =>
     readStorage<boolean>(FIRST_COUPON_USED_KEY, false)
@@ -107,7 +112,6 @@ export function App() {
     setUser(me.user);
     setWishlistIds(me.wishlistIds || []);
     setServerFirstEligible(me.firstCouponEligible);
-    setGoogleConfigured(me.googleConfigured);
   }, []);
 
   useEffect(() => {
@@ -154,15 +158,15 @@ export function App() {
     else if (path.startsWith("/products/")) {
       const id = path.replace("/products/", "");
       const found = products.find((p) => p.id === id);
-      document.title = found ? `${found.name} | Mono FIELD` : "製品詳細 | Mono FIELD";
-    } else if (path === "/company") document.title = "会社概要・青葉台ショールーム | 株式会社Mono FIELD";
+      document.title = found ? `${found.name} | Mono FIELD` : "商品詳細 | Mono FIELD";
+    } else if (path === "/company") document.title = "会社概要・運営体制 | 株式会社Mono FIELD";
     else if (path === "/support") document.title = "ヘルプセンター・お客様サポート | Mono FIELD";
     else if (path === "/orders") document.title = "ご注文照会・適格領収書 | Mono FIELD";
     else if (path === "/account") document.title = "マイページ（Googleアカウント連携） | Mono FIELD";
     else if (path === "/legal/tokushoho") document.title = "特定商取引法に基づく表記 | Mono FIELD";
     else if (path === "/legal/terms") document.title = "ご利用規約 | Mono FIELD";
     else if (path === "/legal/privacy") document.title = "プライバシーポリシー | Mono FIELD";
-    else if (path === "/legal/returns") document.title = "返品・交換・2年間製品保証 | Mono FIELD";
+    else if (path === "/legal/returns") document.title = "返品・交換・1年間店舗保証 | Mono FIELD";
     else if (path === "/legal/shipping") document.title = "配送・送料・お支払いガイド | Mono FIELD";
   }, [path, products]);
 
@@ -180,15 +184,36 @@ export function App() {
     }
   }, []);
 
-  const handleGoogleLogin = () => {
-    const returnTo = path === "/account" ? "/account" : path;
-    window.location.href = `/api/auth/google/login?returnTo=${encodeURIComponent(returnTo)}`;
+  const handleGoogleLogin = async () => {
+    if (authBusy) return;
+    setAuthBusy(true);
+    setAuthError("");
+    setNeedsStandaloneAuth(false);
+    try {
+      const result = await signInWithGoogleFirebase();
+      if (result.ok && result.authMe?.user) {
+        setUser(result.authMe.user);
+        setWishlistIds(result.authMe.wishlistIds || []);
+        setServerFirstEligible(result.authMe.firstCouponEligible);
+        showToast(`${result.authMe.user.name} 様のGoogleアカウントでログインしました。`);
+      } else if (result.error) {
+        setAuthError(result.error);
+        setNeedsStandaloneAuth(Boolean(result.needsStandaloneBrowser));
+        showToast(result.error);
+        if (result.needsStandaloneBrowser && path !== "/account") {
+          navigate("/account");
+        }
+      }
+    } finally {
+      setAuthBusy(false);
+    }
   };
 
   const handleLogout = async () => {
-    await logoutAccount();
+    await signOutGoogleFirebase();
     setUser(null);
     setWishlistIds([]);
+    setAuthError("");
     showToast("Googleアカウントからログアウトしました。");
     if (path === "/account") {
       navigate("/");
@@ -328,7 +353,9 @@ export function App() {
       return (
         <AccountPage
           user={user}
-          googleConfigured={googleConfigured}
+          authBusy={authBusy}
+          authError={authError}
+          needsStandaloneAuth={needsStandaloneAuth}
           onNavigate={navigate}
           onGoogleLogin={handleGoogleLogin}
           onLogout={handleLogout}

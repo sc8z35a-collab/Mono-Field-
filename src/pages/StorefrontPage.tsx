@@ -17,6 +17,8 @@ interface StorefrontPageProps {
   onBuyNow: (product: Product, variant: ProductVariant, qty: number) => void;
 }
 
+const HERO_PICK_IDS = ["p07-hx100a", "p14-speaker", "p22-midot-120w", "p29-shera-vase"];
+
 export function StorefrontPage({
   products,
   loading,
@@ -30,24 +32,48 @@ export function StorefrontPage({
   onBuyNow,
 }: StorefrontPageProps) {
   const [selectedCategory, setSelectedCategory] = useState("すべて");
+  const [selectedBrand, setSelectedBrand] = useState("すべて");
   const [sortBy, setSortBy] = useState("recommended");
   const [query, setQuery] = useState("");
 
   const categories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of products) {
+      counts.set(p.category, (counts.get(p.category) || 0) + 1);
+    }
+    return [
+      { label: "すべて", count: products.length },
+      ...Array.from(counts.entries()).map(([label, count]) => ({ label, count })),
+    ];
+  }, [products]);
+
+  const brands = useMemo(() => {
     const set = new Set<string>(["すべて"]);
-    for (const p of products) set.add(p.category);
+    for (const p of products) {
+      if (p.brand) set.add(p.brand);
+    }
     return Array.from(set);
+  }, [products]);
+
+  const heroPicks = useMemo(() => {
+    if (products.length === 0) return [];
+    const byId = new Map(products.map((p) => [p.id, p]));
+    const picks = HERO_PICK_IDS.map((id) => byId.get(id)).filter((p): p is Product => Boolean(p));
+    return picks.length === 4 ? picks : products.slice(0, 4);
   }, [products]);
 
   const filteredProducts = useMemo(() => {
     const q = query.trim().toLowerCase();
     let list = products.filter((p) => {
       if (selectedCategory !== "すべて" && p.category !== selectedCategory) return false;
+      if (selectedBrand !== "すべて" && p.brand !== selectedBrand) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
+        p.brand.toLowerCase().includes(q) ||
         p.englishName.toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
         p.shortDescription.toLowerCase().includes(q)
       );
     });
@@ -61,7 +87,7 @@ export function StorefrontPage({
     else list.sort((a, b) => a.sortOrder - b.sortOrder);
 
     return list;
-  }, [products, selectedCategory, sortBy, query]);
+  }, [products, selectedCategory, selectedBrand, sortBy, query]);
 
   const hasMf1000 = acquiredCoupons.includes("MF1000");
 
@@ -75,28 +101,34 @@ export function StorefrontPage({
     );
   };
 
+  const resetFilters = () => {
+    setSelectedCategory("すべて");
+    setSelectedBrand("すべて");
+    setQuery("");
+  };
+
   return (
     <div>
-      {/* Editorial Hero */}
+      {/* Commercial EC Hero with Real Flagship Product Showcase */}
       <section className="hero-section">
         <div className="container">
           <div className="hero-grid">
             <div className="hero-copy">
-              <div className="eyebrow">TOKYO AOBADAI DESIGN STUDIO — EST. 2023</div>
+              <div className="eyebrow">ONLINE SELECT EC STORE — TOKYO SHIBUYA / EST. 2023</div>
               <h1 className="hero-title">
-                静寂を携え、
+                暮らしと仕事の定番を、
                 <br />
-                都市と自然の境界を行き来する。
+                確かな検品と適正価格で。
               </h1>
               <p className="hero-lead">
-                株式会社Mono FIELDは、豊岡・燕・諏訪・かほくの国内専門工房と協業し、過剰な装飾を削ぎ落とした5つの定番プロダクトを設計・製造しています。すべての製品に2年間品質保証と国内リペア体制を備えています。
+                株式会社Mono FIELDは、オーディオ・GaN充電器・次世代半固体モバイルバッテリー・記録メディアからSHERA生活日用品まで、自社検証を通過した全{products.length || 35}品目を千葉湾岸自社管理拠点より全国へお届けするオンライン専門ECショップです。
               </p>
               <div className="hero-actions">
                 <a href="#collection" className="btn btn-primary">
-                  コレクションを見る（全5製品）
+                  全商品ラインナップを見る（{products.length || 35}品目）
                 </a>
                 <button type="button" className="btn btn-secondary" onClick={() => onNavigate("/company")}>
-                  会社概要・青葉台スタジオ
+                  会社概要・運営体制
                 </button>
               </div>
               <div className="hero-meta-row">
@@ -109,19 +141,36 @@ export function StorefrontPage({
                   <span>50円ごとに1ポイント付与</span>
                 </div>
                 <div className="hero-meta-item">
-                  <strong>2-YEAR WARRANTY</strong>
-                  <span>全製品2年間品質保証</span>
+                  <strong>SAME-DAY DISPATCH</strong>
+                  <span>平日14時迄の決済で当日出荷</span>
                 </div>
               </div>
             </div>
 
-            <div className="hero-media">
-              <img
-                src="/images/hero-monofield.jpg"
-                alt="Mono FIELD プロダクトコレクション：KAGEROUアルミランタン、チタニウムボトル、モジュラースリングパック、CNCアルミデスクオーガナイザー"
-                fetchPriority="high"
-              />
-              <div className="hero-media-caption">COLLECTION 2024–2026 ／ MF-01 — MF-05</div>
+            <div className="hero-showcase" aria-label="注目ピックアップ製品">
+              {heroPicks.length > 0 ? (
+                <div className="hero-mosaic">
+                  {heroPicks.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="hero-mosaic-card"
+                      onClick={() => onNavigate(`/products/${item.id}`)}
+                    >
+                      <div className="hero-mosaic-img">
+                        <img src={item.imageUrl} alt={item.name} fetchPriority="high" />
+                      </div>
+                      <div className="hero-mosaic-meta">
+                        <span className="hero-mosaic-brand">{item.brand}</span>
+                        <strong>{item.name}</strong>
+                        <span className="mono">{formatYen(item.price)}</span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="hero-mosaic-skeleton">ラインナップを読み込んでいます...</div>
+              )}
             </div>
           </div>
         </div>
@@ -135,7 +184,11 @@ export function StorefrontPage({
             <div className="coupon-text">
               <strong>税込 6,000円以上のご注文で使える 1,000円OFF クーポン</strong>
               <small>
-                通年セールは実施しておりません。{firstCouponEligible ? "初回ご注文時は1回限りの150円OFFクーポンもカートで自動選択可能です。" : ""}（メルマガ登録特典は3%OFF／他クーポン併用不可）
+                常時値引き販売は実施しておりません。
+                {firstCouponEligible
+                  ? "初回ご注文時は1回限りの150円OFFクーポンもカートで自動選択可能です。"
+                  : ""}
+                （メルマガ登録特典は3%OFF／他クーポン併用不可）
               </small>
             </div>
           </div>
@@ -156,19 +209,19 @@ export function StorefrontPage({
         </div>
       </section>
 
-      {/* Product Catalog (Exactly 5 Flagship Products) */}
+      {/* Full 35-Product Catalog */}
       <section id="collection" className="section section-bordered">
         <div className="container">
           <div className="section-header">
             <div>
-              <div className="eyebrow">COLLECTION</div>
-              <h2 className="section-title">プロダクト一覧</h2>
+              <div className="eyebrow">ALL PRODUCTS CATALOG</div>
+              <h2 className="section-title">取扱商品一覧（全{products.length || 35}品目）</h2>
               <p className="section-subtitle">
-                全5製品、消費税込みの定価販売です。各製品ページにて発売以降に寄せられた購入者レビューを全件公開しています。
+                全品消費税込みの総額表示です。各商品ページにてスペック写真・特長詳細と、発売以降に寄せられた購入者レビューを全件公開しています。
               </p>
             </div>
             <div className="mono" style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>
-              表示中：{filteredProducts.length} / {products.length} 製品
+              表示中：{filteredProducts.length} / {products.length} 商品
             </div>
           </div>
 
@@ -176,26 +229,43 @@ export function StorefrontPage({
             <div className="filter-pills" role="group" aria-label="カテゴリ絞り込み">
               {categories.map((cat) => (
                 <button
-                  key={cat}
+                  key={cat.label}
                   type="button"
                   className="filter-pill"
-                  aria-pressed={selectedCategory === cat}
-                  onClick={() => setSelectedCategory(cat)}
+                  aria-pressed={selectedCategory === cat.label}
+                  onClick={() => setSelectedCategory(cat.label)}
                 >
-                  {cat}
+                  {cat.label}
+                  <span className="filter-pill-count">{cat.count}</span>
                 </button>
               ))}
             </div>
 
             <div className="toolbar-controls">
+              <label htmlFor="catalog-brand" className="visually-hidden">
+                ブランド絞り込み
+              </label>
+              <select
+                id="catalog-brand"
+                className="toolbar-select"
+                value={selectedBrand}
+                onChange={(e) => setSelectedBrand(e.target.value)}
+              >
+                {brands.map((b) => (
+                  <option key={b} value={b}>
+                    {b === "すべて" ? "すべてのブランド" : `ブランド：${b}`}
+                  </option>
+                ))}
+              </select>
+
               <label htmlFor="catalog-search" className="visually-hidden">
-                製品を検索
+                商品を検索
               </label>
               <input
                 id="catalog-search"
                 type="search"
                 className="toolbar-input"
-                placeholder="型番・製品名で検索..."
+                placeholder="商品名・ブランド・型番で検索..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -221,12 +291,15 @@ export function StorefrontPage({
 
           {loading ? (
             <p style={{ padding: "3rem 0", textAlign: "center", color: "var(--ink-muted)" }}>
-              製品カタログを読み込んでいます...
+              商品カタログを読み込んでいます...
             </p>
           ) : filteredProducts.length === 0 ? (
-            <p style={{ padding: "3rem 0", textAlign: "center", color: "var(--ink-muted)" }}>
-              条件に一致する製品が見つかりませんでした。
-            </p>
+            <div style={{ padding: "3rem 0", textAlign: "center", color: "var(--ink-muted)" }}>
+              <p style={{ margin: "0 0 1rem" }}>条件に一致する商品が見つかりませんでした。</p>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={resetFilters}>
+                絞り込み条件をリセット
+              </button>
+            </div>
           ) : (
             <div className="product-grid">
               {filteredProducts.map((product) => {
@@ -243,7 +316,7 @@ export function StorefrontPage({
                       onClick={() => onNavigate(`/products/${product.id}`)}
                     >
                       <img src={product.imageUrl} alt={product.name} loading="lazy" />
-                      <span className="product-card-sku">{product.sku}</span>
+                      <span className="product-card-sku">{product.brand || product.sku}</span>
                       <span className={`product-card-stock ${isLowStock ? "low" : ""}`}>
                         {showExactStock
                           ? isLowStock
@@ -282,7 +355,9 @@ export function StorefrontPage({
                           {product.name}
                         </button>
                       </h3>
-                      <p className="product-card-en">{product.englishName}</p>
+                      <p className="product-card-en">
+                        {product.sku} — {product.englishName}
+                      </p>
 
                       <button
                         type="button"
@@ -297,20 +372,18 @@ export function StorefrontPage({
 
                       <p className="product-card-desc">{product.shortDescription}</p>
 
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
-                        <div className="swatch-row" aria-label="展開カラー・仕様" style={{ marginTop: 0 }}>
-                          {product.variants.slice(0, 4).map((v) => (
-                            <span
-                              key={v.code}
-                              className="swatch-dot"
-                              style={{ backgroundColor: v.hex }}
-                              title={v.label}
-                            />
-                          ))}
-                          <span style={{ fontSize: "11.5px", color: "var(--ink-muted)", marginLeft: "0.2rem" }}>
-                            {product.variants.length}仕様
-                          </span>
-                        </div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          flexWrap: "wrap",
+                          gap: "0.4rem",
+                        }}
+                      >
+                        <span className="mono" style={{ fontSize: "11.5px", color: "var(--ink-muted)" }}>
+                          {product.images.length > 1 ? `写真・仕様図 ${product.images.length}枚` : "国内検品済"}
+                        </span>
                         <span className="points-chip">{points.toLocaleString("ja-JP")} pt 付与</span>
                       </div>
 
@@ -362,27 +435,27 @@ export function StorefrontPage({
         </div>
       </section>
 
-      {/* Japanese Craftsmanship & Partner Workshops */}
+      {/* EC Operational Pillars */}
       <section className="section section-bordered">
         <div className="container">
           <div className="section-header">
             <div>
-              <div className="eyebrow">DOMESTIC MANUFACTURING</div>
-              <h2 className="section-title">国内4産地の専門工房とともに作る</h2>
+              <div className="eyebrow">MONO FIELD EC STANDARDS</div>
+              <h2 className="section-title">オンライン専門ECとしての4つの品質基準</h2>
               <p className="section-subtitle">
-                素材ごとに最適化した産地工場と直接契約し、部品単体の供給と長期修理体制を維持しています。
+                実店舗コストを抑えたオンライン専業体制により、検品品質・当日出荷・国内サポートへ投資しています。
               </p>
             </div>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => onNavigate("/company")}>
-              製造パートナー・会社概要を見る
+              会社概要・取扱ブランドを見る
             </button>
           </div>
 
           <div className="craft-grid">
-            {COMPANY.partners.map((p) => (
-              <div key={p.region} className="craft-card">
-                <span className="craft-region">{p.region}</span>
-                <h3>{p.craft}</h3>
+            {COMPANY.ecPillars.map((p) => (
+              <div key={p.code} className="craft-card">
+                <span className="craft-region">{p.code}</span>
+                <h3>{p.title}</h3>
                 <p>{p.detail}</p>
               </div>
             ))}
@@ -390,48 +463,30 @@ export function StorefrontPage({
         </div>
       </section>
 
-      {/* Aobadai Flagship Studio */}
+      {/* Authorized Brand Portfolio & Chiba Fulfillment Overview */}
       <section className="section">
         <div className="container">
-          <div className="showroom-split">
-            <div className="showroom-split-img">
-              <img
-                src="/images/atelier-studio.jpg"
-                alt="Mono FIELD 青葉台デザインスタジオおよび直営ショールーム内観"
-                loading="lazy"
-              />
-            </div>
-            <div className="showroom-split-content">
-              <div className="eyebrow">FLAGSHIP SHOWROOM</div>
-              <h2 className="section-title" style={{ marginTop: 0 }}>
-                {COMPANY.showroom.name}
-              </h2>
-              <p style={{ margin: 0, fontSize: "13.8px", color: "var(--ink-secondary)", lineHeight: 1.85 }}>
-                東京・目黒区青葉台の本社1階にて、全5製品の実物展示・サイズ試着・修理相談を承っております。画面越しでは伝わりにくいチタンの軽さやアルミ削り出しの質感、3層シェルの袖通しを実際にお確かめいただけます。
+          <div className="section-header">
+            <div>
+              <div className="eyebrow">CURATED BRAND LINEUP</div>
+              <h2 className="section-title">正規取扱ブランド・カテゴリー体制</h2>
+              <p className="section-subtitle">
+                すべての電気製品・無線機器でPSEおよび技適表示を確認のうえ、千葉湾岸センターから出荷しています。
               </p>
-              <div style={{ fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.8 }}>
-                <div>
-                  <strong>所在地：</strong>
-                  {COMPANY.showroom.postal} {COMPANY.showroom.address}
-                </div>
-                <div>
-                  <strong>アクセス：</strong>
-                  {COMPANY.hq.access}
-                </div>
-                <div>
-                  <strong>営業時間：</strong>
-                  {COMPANY.showroom.hours}
-                </div>
-              </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.75rem", marginTop: "0.4rem" }}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => onNavigate("/company")}>
-                  アクセス・会社概要を見る
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => onNavigate("/support")}>
-                  ヘルプ・サポート窓口
-                </button>
-              </div>
             </div>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => onNavigate("/support")}>
+              ヘルプセンター・サポート窓口
+            </button>
+          </div>
+
+          <div className="craft-grid">
+            {COMPANY.authorizedBrands.map((b) => (
+              <div key={b.group} className="craft-card">
+                <span className="craft-region">{b.group}</span>
+                <h3>{b.brands}</h3>
+                <p>{b.summary}</p>
+              </div>
+            ))}
           </div>
         </div>
       </section>
@@ -442,20 +497,20 @@ export function StorefrontPage({
           <div className="trust-grid">
             <div className="trust-item">
               <h3>税込3,000円以上で国内送料無料</h3>
-              <p>千葉湾岸フルフィルメントセンターよりヤマト運輸宅急便で発送。平日14時迄のご注文は当日出荷。</p>
+              <p>千葉湾岸フルフィルメントセンターよりヤマト運輸宅急便で発送。平日14時迄の決済完了で当日出荷。</p>
             </div>
             <div className="trust-item">
               <h3>50円で1ポイント＆4種決済対応</h3>
               <p>クレジットカード・PayPay・銀行振込（三菱UFJ銀行）・コンビニ支払い対応。Googleログインで履歴・ポイント自動連携。</p>
             </div>
             <div className="trust-item">
-              <h3>30日間返品対応 &amp; 2年間品質保証</h3>
-              <p>未使用品は到着後30日以内の返品・サイズ交換が可能。初期不良は当社送料負担で即時交換。</p>
+              <h3>30日間未使用返品 &amp; 1年間製品保証</h3>
+              <p>未開封・未使用品は到着後30日以内の返品に対応。初期不良（14日以内）は当社送料負担で即時交換。</p>
             </div>
             <div className="trust-item">
-              <h3>国内オペレーター直通サポート</h3>
+              <h3>渋谷本社オペレーター直通サポート</h3>
               <p>
-                TEL <span className="mono">{COMPANY.contact.supportPhone}</span>（平日10:00〜18:00）。製品選定から修理受付まで自社スタッフが対応。
+                TEL <span className="mono">{COMPANY.contact.supportPhone}</span>（平日10:00〜18:00）。仕様確認から交換・領収書発行まで自社対応。
               </p>
             </div>
           </div>

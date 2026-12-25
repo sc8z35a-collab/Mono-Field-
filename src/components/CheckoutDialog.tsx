@@ -418,7 +418,7 @@ export function CheckoutDialog({
                       <label htmlFor="co-addr1">
                         市区町村・番地 <span className="req-badge">必須</span>
                       </label>
-                      <span id="co-addr1-hint" className="field-hint">例：目黒区青葉台2-14-8</span>
+                      <span id="co-addr1-hint" className="field-hint">例：渋谷区神宮前3-12-5</span>
                       <input
                         id="co-addr1"
                         name="address-line1"
@@ -426,7 +426,7 @@ export function CheckoutDialog({
                         required
                         autoComplete="shipping address-line1"
                         enterKeyHint="next"
-                        placeholder="目黒区青葉台2-14-8"
+                        placeholder="渋谷区神宮前3-12-5"
                         aria-describedby="co-addr1-hint"
                         data-error="co-addr1-error"
                         value={addressLine1}
@@ -444,7 +444,7 @@ export function CheckoutDialog({
                         type="text"
                         autoComplete="shipping address-line2"
                         enterKeyHint="next"
-                        placeholder="青葉台レジデンス 302"
+                        placeholder="パークサイド神宮前 302"
                         aria-describedby="co-addr2-hint"
                         value={addressLine2}
                         onChange={(e) => setAddressLine2(e.target.value)}
