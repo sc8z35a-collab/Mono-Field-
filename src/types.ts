@@ -1,0 +1,163 @@
+export interface ProductVariant {
+  code: string;
+  label: string;
+  hex: string;
+  stock: number;
+}
+
+export interface ProductSpec {
+  label: string;
+  value: string;
+}
+
+export interface ProductFeature {
+  title: string;
+  detail: string;
+}
+
+export interface Product {
+  id: string;
+  sku: string;
+  name: string;
+  englishName: string;
+  category: string;
+  price: number;
+  releaseDate: string;
+  stock: number;
+  imageUrl: string;
+  shortDescription: string;
+  description: string;
+  designNote: string;
+  variants: ProductVariant[];
+  specs: ProductSpec[];
+  care: string[];
+  features: ProductFeature[];
+  included: string[];
+  isFeatured: boolean;
+  sortOrder: number;
+  reviewCount: number;
+  avgRating: number;
+}
+
+export interface Review {
+  id: number;
+  productId: string;
+  authorName: string;
+  authorMeta: string;
+  variantPurchased: string;
+  rating: number;
+  title: string;
+  body: string;
+  verifiedPurchase: boolean;
+  helpfulCount: number;
+  createdAt: string;
+}
+
+export interface ProductDetailResponse {
+  product: Product;
+  distribution: Record<number, number>;
+  reviews: Review[];
+}
+
+export interface CartItem {
+  productId: string;
+  sku: string;
+  name: string;
+  imageUrl: string;
+  price: number;
+  variantCode: string;
+  variantLabel: string;
+  variantHex: string;
+  quantity: number;
+}
+
+export type PaymentMethod = "credit_card" | "paypay" | "bank_transfer" | "konbini";
+
+export interface CouponResult {
+  valid: boolean;
+  code: string | null;
+  label: string;
+  discount: number;
+  message: string;
+}
+
+export interface OrderItem {
+  productId: string;
+  sku: string;
+  name: string;
+  variantCode: string;
+  variantLabel: string;
+  unitPrice: number;
+  quantity: number;
+  lineTotal: number;
+  imageUrl: string;
+}
+
+export interface OrderRecord {
+  orderNumber: string;
+  status: string;
+  statusLabel: string;
+  customer: {
+    name: string;
+    kana: string;
+    email: string;
+    phone: string;
+    postalCode: string;
+    prefecture: string;
+    addressLine1: string;
+    addressLine2: string;
+  };
+  delivery: {
+    date: string;
+    time: string;
+    giftWrapping: boolean;
+  };
+  paymentMethod: PaymentMethod;
+  paymentMethodLabel: string;
+  paymentDetail: Record<string, string | number>;
+  couponCode: string | null;
+  subtotal: number;
+  discount: number;
+  shippingFee: number;
+  giftFee: number;
+  paymentFee: number;
+  taxIncluded: number;
+  total: number;
+  pointsEarned: number;
+  items: OrderItem[];
+  createdAt: string;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  picture: string | null;
+  points: number;
+  firstCouponUsed?: boolean;
+  firstCouponEligible?: boolean;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  user: AuthUser | null;
+  wishlistIds: string[];
+  firstCouponEligible: boolean;
+  googleConfigured: boolean;
+}
+
+export interface PointTransaction {
+  id: number;
+  orderNumber: string | null;
+  pointsDelta: number;
+  reason: string;
+  createdAt: string;
+}
+
+export interface AccountOverview {
+  user: AuthUser;
+  orders: OrderRecord[];
+  wishlist: Array<Product & { wishlistedAt: string }>;
+  browsingHistory: Array<Product & { viewedAt: string }>;
+  pointTransactions: PointTransaction[];
+}
