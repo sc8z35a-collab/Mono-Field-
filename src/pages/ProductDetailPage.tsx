@@ -14,6 +14,8 @@ interface ProductDetailPageProps {
   productId: string;
   wishlistIds: string[];
   isAuthenticated: boolean;
+  overallRank?: number;
+  categoryRank?: number;
   onToggleWishlist: (productId: string) => void;
   onNavigate: (path: string) => void;
   onAddToCart: (product: Product, variant: ProductVariant, qty: number, openCart?: boolean) => void;
@@ -27,6 +29,8 @@ export function ProductDetailPage({
   productId,
   wishlistIds,
   isAuthenticated,
+  overallRank,
+  categoryRank,
   onToggleWishlist,
   onNavigate,
   onAddToCart,
@@ -278,6 +282,28 @@ export function ProductDetailPage({
               <span>／</span>
               <span>発売開始日：{formatJapaneseDate(product.releaseDate)}</span>
             </div>
+            {((overallRank && overallRank <= 10) || categoryRank === 1) && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem", marginTop: "0.55rem" }}>
+                {overallRank && overallRank <= 10 && (
+                  <button
+                    type="button"
+                    className="pdp-rank-pill"
+                    onClick={() => onNavigate("/ranking")}
+                  >
+                    総合売上ランキング {overallRank}位
+                  </button>
+                )}
+                {categoryRank === 1 && (
+                  <button
+                    type="button"
+                    className="pdp-rank-pill category"
+                    onClick={() => onNavigate("/ranking")}
+                  >
+                    {product.category} 売上1位
+                  </button>
+                )}
+              </div>
+            )}
             <h1 className="pdp-title" style={{ marginTop: "0.45rem" }}>
               {product.name}
             </h1>
@@ -447,7 +473,7 @@ export function ProductDetailPage({
               <summary>配送・送料・返品および1年間店舗保証について</summary>
               <div className="accordion-body">
                 <p style={{ margin: "0 0 0.5rem" }}>
-                  ヤマト運輸宅急便にて千葉湾岸フルフィルメント＆検品センターより出荷いたします（税込 ¥3,000以上で全国送料無料／未満は全国一律 ¥660・沖縄離島 ¥1,320）。
+                  ヤマト運輸宅急便にて全国へお届けいたします（税込 ¥3,000以上で全国送料無料／未満は全国一律 ¥660・沖縄離島 ¥1,320）。平日14時までの決済完了で当日出荷に対応しています。
                 </p>
                 <p style={{ margin: 0 }}>
                   未開封・未使用品は到着後30日以内の返品に対応しております（消耗品を除く）。初期不良（14日以内）は当社送料負担で即時交換いたします。電気機器・オーディオ・PC周辺機器には1年間の国内店舗保証が付帯します。ご相談は{" "}

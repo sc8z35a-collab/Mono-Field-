@@ -2966,3 +2966,229 @@ dialog.modal-dialog.modal-sm[open] {
   font-weight: 600;
   color: var(--ink-primary);
 }
+
+/* ---------- Google Account Saved Card Ready Box ---------- */
+.saved-card-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.9rem;
+  padding: 1rem 1.15rem;
+  background: var(--accent-moss-soft);
+  border: 1px solid rgba(36, 70, 56, 0.35);
+}
+
+/* ---------- Sales Ranking Grid & Metallic Badges ---------- */
+.ranking-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.4rem;
+}
+
+@media (max-width: 980px) {
+  .ranking-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .ranking-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.rank-badge {
+  position: absolute;
+  top: 0.7rem;
+  left: 0.7rem;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 0.24rem 0.62rem;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+}
+
+.rank-badge.rank-1 {
+  background: linear-gradient(135deg, #b8892a 0%, #dfc06d 50%, #9b6f1b 100%);
+  color: #161614;
+  border: 1px solid #8a6216;
+}
+
+.rank-badge.rank-2 {
+  background: linear-gradient(135deg, #8b9097 0%, #d5d9de 50%, #72777e 100%);
+  color: #161614;
+  border: 1px solid #666b72;
+}
+
+.rank-badge.rank-3 {
+  background: linear-gradient(135deg, #9d5e37 0%, #d3966e 50%, #7d4726 100%);
+  color: #ffffff;
+  border: 1px solid #6b3b1e;
+}
+
+.rank-badge.rank-other {
+  background: rgba(22, 22, 20, 0.88);
+  color: #f7f6f2;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+/* ---------- Category #1 Winner Strip ---------- */
+.cat-winner-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.85rem;
+}
+
+.cat-winner-card {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.65rem;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  text-align: left;
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+
+.cat-winner-card:hover {
+  border-color: var(--ink-primary);
+  transform: translateY(-1px);
+}
+
+.cat-winner-thumb {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  flex-shrink: 0;
+  background: #ffffff;
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.cat-winner-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.cat-winner-thumb .rank-badge {
+  top: 3px;
+  left: 3px;
+  min-width: auto;
+  padding: 0.08rem 0.34rem;
+  font-size: 10px;
+}
+
+.cat-winner-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.cat-winner-label {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cat-winner-info strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- Product Detail Ranking Pill ---------- */
+.pdp-rank-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.65rem;
+  background: #fdf6e4;
+  border: 1px solid #d4b05c;
+  color: #6d4c08;
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.pdp-rank-pill:hover {
+  background: #f8ebc8;
+  border-color: #9b6f1b;
+}
+
+.pdp-rank-pill.category {
+  background: var(--accent-moss-soft);
+  border-color: rgba(36, 70, 56, 0.35);
+  color: var(--accent-moss);
+}
+
+/* ---------- Corporate Organization & Compliance Grids ---------- */
+.org-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 1rem;
+}
+
+.org-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  padding: 1.2rem 1.3rem;
+}
+
+.org-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--bg-stone);
+}
+
+.org-card-head h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.org-headcount {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-moss);
+  background: var(--accent-moss-soft);
+  padding: 0.1rem 0.45rem;
+  white-space: nowrap;
+}
+
+.org-card p {
+  margin: 0;
+  font-size: 12.8px;
+  color: var(--ink-secondary);
+  line-height: 1.75;
+}
+
+.compliance-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.15rem;
+}
+
+@media (max-width: 720px) {
+  .compliance-grid {
+    grid-template-columns: 1fr;
+  }
+}
+

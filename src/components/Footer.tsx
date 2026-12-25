@@ -54,7 +54,7 @@ export function Footer({ onNavigate, onOpenCookieSettings, onCouponAcquired }: F
               適格請求書発行事業者登録番号：<span className="mono">{COMPANY.invoiceNumber}</span>
             </p>
             <p style={{ fontSize: "12.5px", color: "rgba(247,246,242,0.85)", margin: "0 0 0.35rem" }}>
-              カスタマーサポート（渋谷本社オペレーター直通）
+              カスタマーサポート（自社専任オペレーター直通）
             </p>
             <p className="mono" style={{ fontSize: "16px", fontWeight: 600, margin: "0 0 0.25rem", color: "#FFFFFF" }}>
               {COMPANY.contact.supportPhone}
@@ -102,26 +102,26 @@ export function Footer({ onNavigate, onOpenCookieSettings, onCouponAcquired }: F
           </div>
 
           <div className="footer-col">
-            <h3>STORE &amp; PICKUPS</h3>
+            <h3>STORE &amp; RANKING</h3>
             <ul className="footer-links">
-              <li><button type="button" onClick={() => onNavigate("/")}>全商品一覧（35品目）</button></li>
+              <li><button type="button" onClick={() => onNavigate("/")}>全商品ラインナップ</button></li>
+              <li><button type="button" onClick={() => onNavigate("/ranking")}>売上ランキング（総合・カテゴリー別）</button></li>
               <li><button type="button" onClick={() => onNavigate("/products/p07-hx100a")}>TBell HX 100A ワイヤレスヘッドホン</button></li>
-              <li><button type="button" onClick={() => onNavigate("/products/p08-phece10000")}>Phece 半固体電池10000mAh</button></li>
-              <li><button type="button" onClick={() => onNavigate("/products/p18-raspi4-8gb")}>Raspberry Pi 4 8GB</button></li>
-              <li><button type="button" onClick={() => onNavigate("/products/p22-midot-120w")}>MIDOT 120W 3ポートGaN充電器</button></li>
-              <li><button type="button" onClick={() => onNavigate("/products/p30-shera-kscissors")}>SHERA 分解洗浄キッチンバサミ</button></li>
+              <li><button type="button" onClick={() => onNavigate("/products/p36-shera-airduster")}>SHERA 電動エアダスター</button></li>
+              <li><button type="button" onClick={() => onNavigate("/products/p37-midot-3in1")}>MIDOT 3in1充電スタンド</button></li>
+              <li><button type="button" onClick={() => onNavigate("/products/p41-tbell-bone")}>TBell 骨伝導イヤホン</button></li>
             </ul>
           </div>
 
           <div className="footer-col">
             <h3>CUSTOMER SUPPORT</h3>
             <ul className="footer-links">
-              <li><button type="button" onClick={() => onNavigate("/account")}>マイページ（Googleログイン・ポイント）</button></li>
+              <li><button type="button" onClick={() => onNavigate("/account")}>マイページ（Googleログイン・自動保存管理）</button></li>
               <li><button type="button" onClick={() => onNavigate("/orders")}>ご注文照会・適格領収書発行</button></li>
               <li><button type="button" onClick={() => onNavigate("/support")}>ヘルプセンター・よくある質問（FAQ）</button></li>
-              <li><button type="button" onClick={() => onNavigate("/legal/shipping")}>配送・送料・お支払い方法ガイド</button></li>
+              <li><button type="button" onClick={() => onNavigate("/legal/shipping")}>ご利用ガイド（配送・決済・クーポン）</button></li>
               <li><button type="button" onClick={() => onNavigate("/legal/returns")}>返品・交換・1年間店舗保証</button></li>
-              <li><button type="button" onClick={() => onNavigate("/company")}>会社概要・物流検品拠点</button></li>
+              <li><button type="button" onClick={() => onNavigate("/company")}>会社概要・運営体制・法令遵守</button></li>
             </ul>
           </div>
 
@@ -129,9 +129,9 @@ export function Footer({ onNavigate, onOpenCookieSettings, onCouponAcquired }: F
             <h3>LEGAL &amp; COMPLIANCE</h3>
             <ul className="footer-links">
               <li><button type="button" onClick={() => onNavigate("/legal/tokushoho")}>特定商取引法に基づく表記</button></li>
-              <li><button type="button" onClick={() => onNavigate("/legal/terms")}>ご利用規約</button></li>
+              <li><button type="button" onClick={() => onNavigate("/legal/terms")}>ご利用規約（全14条）</button></li>
               <li><button type="button" onClick={() => onNavigate("/legal/privacy")}>プライバシーポリシー（個人情報保護方針）</button></li>
-              <li><button type="button" onClick={() => onNavigate("/legal/returns")}>契約不適合・保証規定</button></li>
+              <li><button type="button" onClick={() => onNavigate("/legal/returns")}>キャンセル・契約不適合・保証規定</button></li>
               <li><button type="button" onClick={onOpenCookieSettings}>Cookie設定の管理</button></li>
             </ul>
           </div>

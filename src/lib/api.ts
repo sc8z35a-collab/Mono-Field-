@@ -6,7 +6,9 @@ import type {
   PaymentMethod,
   Product,
   ProductDetailResponse,
+  RankingsResponse,
   Review,
+  SavedCheckoutProfile,
 } from "../types";
 
 export async function fetchAuthMe(): Promise<AuthMeResponse> {
@@ -17,7 +19,8 @@ export async function fetchAuthMe(): Promise<AuthMeResponse> {
       user: null,
       wishlistIds: [],
       firstCouponEligible: true,
-      googleConfigured: false,
+      googleConfigured: true,
+      savedCheckout: null,
     };
   }
   return (await res.json()) as AuthMeResponse;
@@ -32,6 +35,42 @@ export async function fetchAccountOverview(): Promise<AccountOverview> {
   const data = (await res.json()) as AccountOverview & { error?: string };
   if (!res.ok) throw new Error(data.error || "アカウント情報の取得に失敗しました。");
   return data;
+}
+
+export async function fetchSavedCheckoutApi(): Promise<SavedCheckoutProfile | null> {
+  const res = await fetch("/api/account/saved-checkout", { credentials: "same-origin" });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { savedCheckout?: SavedCheckoutProfile | null };
+  return data.savedCheckout || null;
+}
+
+export async function saveCheckoutProfileApi(
+  payload: Partial<SavedCheckoutProfile>
+): Promise<{ savedCheckout: SavedCheckoutProfile | null; message: string }> {
+  const res = await fetch("/api/account/saved-checkout", {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    savedCheckout?: SavedCheckoutProfile | null;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok) throw new Error(data.error || "保存に失敗しました。");
+  return {
+    savedCheckout: data.savedCheckout || null,
+    message: data.message || "保存しました。",
+  };
+}
+
+export async function deleteSavedCheckoutApi(): Promise<void> {
+  const res = await fetch("/api/account/saved-checkout", {
+    method: "DELETE",
+    credentials: "same-origin",
+  });
+  if (!res.ok) throw new Error("保存情報の削除に失敗しました。");
 }
 
 export async function toggleWishlistApi(
@@ -69,14 +108,20 @@ export async function clearBrowsingHistoryApi(): Promise<void> {
 
 export async function fetchProducts(): Promise<Product[]> {
   const res = await fetch("/api/products");
-  if (!res.ok) throw new Error("製品一覧の取得に失敗しました。");
+  if (!res.ok) throw new Error("商品一覧の取得に失敗しました。");
   const data = (await res.json()) as { products: Product[] };
   return data.products;
 }
 
+export async function fetchRankings(): Promise<RankingsResponse> {
+  const res = await fetch("/api/rankings");
+  if (!res.ok) throw new Error("売上ランキングの取得に失敗しました。");
+  return (await res.json()) as RankingsResponse;
+}
+
 export async function fetchProductDetail(productId: string): Promise<ProductDetailResponse> {
   const res = await fetch(`/api/products/${encodeURIComponent(productId)}`);
-  if (!res.ok) throw new Error("製品詳細の取得に失敗しました。");
+  if (!res.ok) throw new Error("商品詳細の取得に失敗しました。");
   return (await res.json()) as ProductDetailResponse;
 }
 

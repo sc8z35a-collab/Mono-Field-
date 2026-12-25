@@ -7,56 +7,56 @@ interface SupportPageProps {
 }
 
 const INQUIRY_CATEGORIES = [
-  "ご注文・配送状況の確認",
-  "返品・交換・初期不良のご相談",
-  "1年間店舗保証・動作不良・付属品について",
-  "商品仕様・互換性（PSE / 技適 / 対応規格）・再入荷について",
-  "お支払い（クレカ・PayPay・銀行振込・コンビニ）・ポイント・領収書について",
-  "Googleログイン・マイページ・欲しいものリストについて",
-  "法人大口調達（6点以上）・卸売・取材のご依頼",
-  "個人情報開示請求・その他のお問い合わせ",
+  "ご注文・発送状況・発送前キャンセルのご連絡",
+  "返品・交換・初期不良・輸送破損のご相談",
+  "1年間国内店舗保証・動作不良・付属品について",
+  "商品仕様・法令適合（PSE / 技適 / 食品衛生法）・互換性について",
+  "お支払い（クレカ・PayPay・銀行振込・コンビニ）・ポイント・適格領収書について",
+  "Googleログイン・保存済み住所/決済情報・マイページについて",
+  "法人大口調達（6点以上）・見積書・卸売・取材のご依頼",
+  "個人情報の開示・訂正・削除請求・その他のお問い合わせ",
 ];
 
 const HELP_TOPICS = [
   {
-    code: "01 / SHIPPING",
-    title: "送料・当日出荷・配送追跡",
-    desc: "税込3,000円以上で全国送料無料。平日14時迄の決済完了分は千葉湾岸センターより当日出荷。",
-    actionLabel: "配送・送料ガイドを見る",
+    code: "01 / SHIPPING & CANCEL",
+    title: "送料・当日出荷・発送前キャンセル",
+    desc: "税込3,000円以上で全国送料無料。平日14時迄の決済完了で当日出荷（出荷前キャンセルは平日13:30迄）。",
+    actionLabel: "配送・ご利用ガイドを見る",
     path: "/legal/shipping",
   },
   {
-    code: "02 / PAYMENT & POINTS",
-    title: "4種決済・ポイント（50円=1pt）",
-    desc: "クレカ・PayPay・銀行振込（三菱UFJ）・コンビニ払い対応。50円ごとに1ポイント自動付与。",
+    code: "02 / PAYMENT & INVOICE",
+    title: "4種決済・ポイント・適格領収書",
+    desc: "クレカ・PayPay・銀行振込（三菱UFJ）・コンビニ払い対応。50円＝1pt還元、インボイス領収書即時発行。",
     actionLabel: "ご注文照会・領収書へ",
     path: "/orders",
   },
   {
-    code: "03 / COUPONS",
-    title: "初回150円OFF・1,000円OFFクーポン",
-    desc: "初回注文は150円OFF（1回限り）を自動候補から選択可。税込6,000円以上で1,000円OFFも配布中。",
-    actionLabel: "ストアでクーポンを見る",
-    path: "/",
+    code: "03 / RANKING & COUPONS",
+    title: "売上ランキング・クーポン利用条件",
+    desc: "初回注文150円OFF（1回限り）・税込6,000円以上で1,000円OFF・メルマガ3%OFF。人気商品比較はこちら。",
+    actionLabel: "売上ランキングを見る",
+    path: "/ranking",
   },
   {
     code: "04 / RETURNS & WARRANTY",
-    title: "30日間未使用返品・1年間店舗保証",
-    desc: "未開封・未使用品は到着後30日以内返品可。初期不良は当社送料負担で即時交換。",
-    actionLabel: "返品・保証ポリシーを見る",
+    title: "初期不良14日・未使用返品30日・1年保証",
+    desc: "初期不良・破損は当社全額負担で交換・返金。未開封品は30日間返品対応、電気製品は1年間国内店舗保証。",
+    actionLabel: "返品・保証規定を見る",
     path: "/legal/returns",
   },
   {
     code: "05 / GOOGLE ACCOUNT",
-    title: "Googleアカウント連携・履歴管理",
-    desc: "ログイン不要で購入可能。Googleログインすると閲覧履歴・購入履歴・欲しいものリストが連携。",
+    title: "Googleログイン・住所/カード自動保存",
+    desc: "ログインなしでも購入可。Googleログインなら住所・決済情報・履歴・欲しいものリストを自動連携（削除可）。",
     actionLabel: "マイページを開く",
     path: "/account",
   },
   {
-    code: "06 / LEGAL & CORPORATE",
-    title: "特定商取引法・インボイス・会社概要",
-    desc: "登録番号 T8011001154829。渋谷本社・千葉物流拠点・振込先口座および各種規約を公開。",
+    code: "06 / LEGAL & PRIVACY",
+    title: "特定商取引法・利用規約・個人情報保護",
+    desc: "適格請求書登録番号 T8011001154829。特定商取引法表記・消費者契約法準拠の規約・会社概要を公開。",
     actionLabel: "特定商取引法表記を見る",
     path: "/legal/tokushoho",
   },
@@ -70,7 +70,7 @@ function getOperatorStatus(): { open: boolean; label: string } {
   const isOpen = isWeekday && hour >= 10 && hour < 18;
   return {
     open: isOpen,
-    label: isOpen ? "現在オペレーター電話窓口 受付中" : "現在営業時間外（メールフォームは24時間受付）",
+    label: isOpen ? "現在オペレーター電話窓口 受付中" : "現在営業時間外（お問い合わせフォームは24時間受付）",
   };
 }
 
@@ -86,19 +86,25 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
   const [receipt, setReceipt] = useState<{ ticketNumber: string; message: string } | null>(null);
   const [expandAllFaq, setExpandAllFaq] = useState(false);
   const [faqSearch, setFaqSearch] = useState("");
+  const [faqCategoryFilter, setFaqCategoryFilter] = useState("すべて");
 
   const opStatus = useMemo(() => getOperatorStatus(), []);
 
   const filteredFaq = useMemo(() => {
     const q = faqSearch.trim().toLowerCase();
-    if (!q) return FAQ_CATEGORIES;
-    return FAQ_CATEGORIES.map((group) => ({
-      ...group,
-      items: group.items.filter(
-        (item) => item.q.toLowerCase().includes(q) || item.a.toLowerCase().includes(q)
-      ),
-    })).filter((g) => g.items.length > 0);
-  }, [faqSearch]);
+    return FAQ_CATEGORIES.filter(
+      (group) => faqCategoryFilter === "すべて" || group.category === faqCategoryFilter
+    )
+      .map((group) => ({
+        ...group,
+        items: !q
+          ? group.items
+          : group.items.filter(
+              (item) => item.q.toLowerCase().includes(q) || item.a.toLowerCase().includes(q)
+            ),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [faqSearch, faqCategoryFilter]);
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -143,12 +149,12 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
       </nav>
 
       <header style={{ marginBottom: "2.25rem" }}>
-        <div className="eyebrow">HELP CENTER &amp; CUSTOMER SUPPORT</div>
+        <div className="eyebrow">HELP CENTER &amp; CUSTOMER EXPERIENCE DESK</div>
         <h1 className="section-title" style={{ fontSize: "clamp(1.7rem, 2.8vw, 2.35rem)" }}>
           ヘルプセンター・お客様サポート
         </h1>
-        <p style={{ maxWidth: "68ch", color: "var(--ink-secondary)", fontSize: "14px", lineHeight: 1.85 }}>
-          Mono FIELDでは外部コールセンターに委託せず、東京・渋谷本社の自社専任オペレーターがすべてのご相談に直接対応しております。商品仕様・対応規格の確認から、配送・返品・1年間店舗保証・適格領収書まで下記よりご案内いたします。
+        <p style={{ maxWidth: "70ch", color: "var(--ink-secondary)", fontSize: "14px", lineHeight: 1.85 }}>
+          Mono FIELDでは外部コールセンターに丸投げせず、自社カスタマーエクスペリエンス部の専任オペレーターがすべてのご相談に直接対応しております。商品仕様・対応規格のご確認から、配送・キャンセル・返品・1年間国内店舗保証・適格領収書まで下記よりご案内いたします。
         </p>
       </header>
 
@@ -185,7 +191,7 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
       <section className="desk-grid" aria-label="お問い合わせ窓口一覧">
         <div className="desk-card">
           <span className="eyebrow">OPERATOR PHONE DESK</span>
-          <h2>お電話窓口（渋谷本社オペレーター直通）</h2>
+          <h2>お電話窓口（自社専任オペレーター直通）</h2>
           <div className="desk-phone">{COMPANY.contact.supportPhone}</div>
           <div style={{ marginBottom: "0.45rem" }}>
             <span
@@ -205,40 +211,72 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
             受付時間：{COMPANY.contact.supportHours}
           </p>
           <p style={{ margin: 0, fontSize: "11.5px", color: "var(--ink-muted)" }}>
-            ※通話料はお客様ご負担となります。セキュリティ保護のため、お電話での新規注文・カード番号の聞き取りは承っておりません。
+            ※通話料はお客様ご負担となります。セキュリティ保護のため、お電話での新規ご注文受付およびクレジットカード番号のお聞き取りは行っておりません。
           </p>
         </div>
 
         <div className="desk-card">
-          <span className="eyebrow">EMAIL &amp; CORPORATE DESK</span>
-          <h2>メール・法人大口調達窓口</h2>
+          <span className="eyebrow">EMAIL &amp; SPECIALIZED DESKS</span>
+          <h2>メール・法人大口調達・個人情報窓口</h2>
           <div className="mono" style={{ fontSize: "15px", fontWeight: 600, margin: "0.55rem 0 0.35rem" }}>
             {COMPANY.contact.supportEmail}
           </div>
           <p style={{ margin: "0 0 0.45rem", fontSize: "12.5px", color: "var(--ink-secondary)" }}>
-            24時間受付・原則 1営業日以内に担当オペレーターより返信いたします。
+            24時間受付・原則 1営業日以内に担当オペレーターよりご返信いたします。
           </p>
-          <div style={{ fontSize: "12px", color: "var(--ink-muted)", borderTop: "1px solid var(--bg-stone)", paddingTop: "0.55rem", lineHeight: 1.7 }}>
-            法人・6点以上大量注文・取材：<span className="mono">{COMPANY.contact.corporatePhone}</span> ／ {COMPANY.contact.corporateEmail}
+          <div style={{ fontSize: "12px", color: "var(--ink-muted)", borderTop: "1px solid var(--bg-stone)", paddingTop: "0.55rem", lineHeight: 1.75 }}>
+            法人・6点以上大口調達・見積依頼：<span className="mono">{COMPANY.contact.corporatePhone}</span> ／ <span className="mono">{COMPANY.contact.corporateEmail}</span>
             <br />
-            個人情報相談窓口：{COMPANY.contact.privacyEmail}
+            個人情報開示・相談窓口：<span className="mono">{COMPANY.contact.privacyEmail}</span>（管理責任者：佐伯 健一）
           </div>
         </div>
 
         <div className="desk-card">
-          <span className="eyebrow">RETURNS &amp; QC CENTER</span>
-          <h2>返品・初期不良・保証交換 返送先</h2>
+          <span className="eyebrow">RETURNS &amp; INSPECTION RECEPTION</span>
+          <h2>返品・初期不良・1年間保証 返送先</h2>
           <p style={{ margin: "0.45rem 0", fontSize: "13px", fontWeight: 600 }}>
-            {COMPANY.fulfillment.name}
+            {COMPANY.logisticsModel.returnsDeskName}
           </p>
           <p style={{ margin: "0 0 0.45rem", fontSize: "12.5px", color: "var(--ink-secondary)", lineHeight: 1.7 }}>
-            {COMPANY.fulfillment.postal}
+            {COMPANY.logisticsModel.returnsPostal}
             <br />
-            {COMPANY.fulfillment.address}
+            {COMPANY.logisticsModel.returnsAddress}
           </p>
           <p style={{ margin: 0, fontSize: "11.5px", color: "var(--ink-muted)" }}>
-            ※返送前に必ずお電話または下記フォームにて受付番号を取得のうえご発送ください。
+            ※事前連絡なしの着払い返送はお受け取りできない場合がございます。必ず事前に受付番号を取得のうえご発送ください。
           </p>
+        </div>
+      </section>
+
+      {/* Transparent Comparison Matrix: Cancel vs DOA vs 1-Year Warranty vs Unused Return */}
+      <section style={{ marginBottom: "3.25rem" }} aria-labelledby="return-matrix-heading">
+        <div className="eyebrow">CLEAR POLICY MATRIX</div>
+        <h2 id="return-matrix-heading" className="section-title" style={{ marginBottom: "0.9rem" }}>
+          キャンセル・返品・交換・1年間店舗保証の対応早見表
+        </h2>
+        <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="return-matrix-heading">
+          <table className="data-table responsive-stack">
+            <thead>
+              <tr>
+                <th>区分</th>
+                <th>受付期限</th>
+                <th>送料負担</th>
+                <th>対応内容</th>
+                <th>適用条件・備考</th>
+              </tr>
+            </thead>
+            <tbody>
+              {COMPANY.returnComparisonTable.map((row) => (
+                <tr key={row.caseType}>
+                  <th>{row.caseType}</th>
+                  <td data-label="受付期限">{row.deadline}</td>
+                  <td data-label="送料負担">{row.shippingCost}</td>
+                  <td data-label="対応内容">{row.handling}</td>
+                  <td data-label="適用条件・備考">{row.condition}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </section>
 
@@ -251,31 +289,31 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
         <div className="desk-grid" style={{ marginBottom: 0 }}>
           <div className="desk-card">
             <span className="mono" style={{ fontSize: "11.5px", color: "var(--accent-moss)", fontWeight: 600 }}>STEP 01</span>
-            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>受付番号の発行</h3>
+            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>事前ご連絡・受付番号の発行</h3>
             <p style={{ margin: 0, fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-              ご注文番号と症状・ご希望内容を下記フォームまたはお電話（<span className="mono">{COMPANY.contact.supportPhone}</span>）にてお知らせください。当日〜1営業日以内に受付番号をご案内します。
+              ご注文番号と症状・ご希望内容を下記フォームまたはお電話（<span className="mono">{COMPANY.contact.supportPhone}</span>）にてお知らせください。原則1営業日以内に専用の受付番号をご案内します。
             </p>
           </div>
           <div className="desk-card">
             <span className="mono" style={{ fontSize: "11.5px", color: "var(--accent-moss)", fontWeight: 600 }}>STEP 02</span>
-            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>千葉検品センターへ発送</h3>
+            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>返品・検品受付窓口へご発送</h3>
             <p style={{ margin: 0, fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-              ご案内した受付番号をメモにご記入のうえ同梱し、千葉湾岸フルフィルメント＆検品センターへご発送ください（初期不良・1年保証対象は着払い／お客様都合返品は元払い）。
+              ご案内した受付番号をメモにご記入のうえ同梱し、上記「返品・検品受付係」宛にご発送ください（初期不良・1年間保証対象は着払い／お客様都合返品は元払い）。
             </p>
           </div>
           <div className="desk-card">
             <span className="mono" style={{ fontSize: "11.5px", color: "var(--accent-moss)", fontWeight: 600 }}>STEP 03</span>
-            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>検品・良品交換・返金</h3>
+            <h3 style={{ margin: "0.25rem 0 0.4rem", fontSize: "15px" }}>検品・良品交換またはご返金</h3>
             <p style={{ margin: 0, fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-              到着後2営業日以内に動作確認・検品結果をご連絡します。初期不良・保証対象は新品または同等良品を速やかに再発送し、返品は5営業日以内に返金処理いたします。
+              到着後2営業日以内に検品・動作確認結果をご連絡いたします。交換品は速やかに再出荷し、返金の場合は5営業日以内に決済取消または銀行振込にて処理いたします。
             </p>
           </div>
         </div>
       </section>
 
-      {/* Searchable FAQ Section */}
+      {/* Searchable & Category-Filterable FAQ Section */}
       <section style={{ marginBottom: "3.5rem" }} aria-labelledby="faq-main-heading">
-        <div className="section-header" style={{ marginBottom: "1.25rem" }}>
+        <div className="section-header" style={{ marginBottom: "1rem" }}>
           <div>
             <div className="eyebrow">FREQUENTLY ASKED QUESTIONS</div>
             <h2 id="faq-main-heading" className="section-title">
@@ -290,7 +328,7 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
               id="faq-search-input"
               type="search"
               className="toolbar-input"
-              placeholder="送料、ポイント、PSE、返品、領収書..."
+              placeholder="送料、カード自動保存、PSE、返品、領収書..."
               value={faqSearch}
               onChange={(e) => setFaqSearch(e.target.value)}
             />
@@ -303,6 +341,28 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
               {expandAllFaq ? "すべて閉じる" : "すべて開く"}
             </button>
           </div>
+        </div>
+
+        <div className="filter-pills" role="group" aria-label="FAQカテゴリー絞り込み" style={{ marginBottom: "1.4rem" }}>
+          <button
+            type="button"
+            className="filter-pill"
+            aria-pressed={faqCategoryFilter === "すべて"}
+            onClick={() => setFaqCategoryFilter("すべて")}
+          >
+            すべて
+          </button>
+          {FAQ_CATEGORIES.map((group) => (
+            <button
+              key={group.category}
+              type="button"
+              className="filter-pill"
+              aria-pressed={faqCategoryFilter === group.category}
+              onClick={() => setFaqCategoryFilter(group.category)}
+            >
+              {group.category.replace("について", "")}
+            </button>
+          ))}
         </div>
 
         {filteredFaq.length === 0 ? (
@@ -337,7 +397,7 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
         <div className="checkout-card" style={{ maxWidth: "780px" }}>
           <div className="eyebrow">INQUIRY FORM</div>
           <h2 id="contact-form-heading" style={{ fontSize: "18px", marginTop: "0.25rem" }}>
-            お問い合わせフォーム（24時間受付）
+            お問い合わせフォーム（24時間受付・1営業日以内返信目安）
           </h2>
 
           {receipt ? (

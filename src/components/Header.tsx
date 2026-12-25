@@ -15,6 +15,7 @@ interface HeaderProps {
 
 const NAV_ITEMS = [
   { path: "/", label: "オンラインストア" },
+  { path: "/ranking", label: "売上ランキング" },
   { path: "/company", label: "会社概要" },
   { path: "/support", label: "ヘルプ・サポート" },
   { path: "/orders", label: "ご注文照会" },

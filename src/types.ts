@@ -30,6 +30,7 @@ export interface Product {
   price: number;
   releaseDate: string;
   stock: number;
+  salesCount: number;
   imageUrl: string;
   images: ProductImage[];
   shortDescription: string;
@@ -66,6 +67,12 @@ export interface ProductDetailResponse {
   reviews: Review[];
 }
 
+export interface RankingsResponse {
+  overall: Product[];
+  byCategory: Record<string, Product[]>;
+  updatedAt: string;
+}
+
 export interface CartItem {
   productId: string;
   sku: string;
@@ -79,6 +86,27 @@ export interface CartItem {
 }
 
 export type PaymentMethod = "credit_card" | "paypay" | "bank_transfer" | "konbini";
+
+export interface SavedCheckoutProfile {
+  customerName: string;
+  customerKana: string;
+  customerEmail: string;
+  customerPhone: string;
+  postalCode: string;
+  prefecture: string;
+  addressLine1: string;
+  addressLine2: string;
+  deliveryTime: string;
+  paymentMethod: PaymentMethod;
+  cardNumber: string;
+  cardName: string;
+  cardExp: string;
+  cardCsc: string;
+  cardInstallments: string;
+  paypayPhone: string;
+  konbiniStore: string;
+  updatedAt: string;
+}
 
 export interface CouponResult {
   valid: boolean;
@@ -151,6 +179,7 @@ export interface AuthMeResponse {
   wishlistIds: string[];
   firstCouponEligible: boolean;
   googleConfigured: boolean;
+  savedCheckout?: SavedCheckoutProfile | null;
 }
 
 export interface PointTransaction {
@@ -167,4 +196,5 @@ export interface AccountOverview {
   wishlist: Array<Product & { wishlistedAt: string }>;
   browsingHistory: Array<Product & { viewedAt: string }>;
   pointTransactions: PointTransaction[];
+  savedCheckout: SavedCheckoutProfile | null;
 }

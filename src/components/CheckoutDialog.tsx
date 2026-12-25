@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { COMPANY } from "../data/companyAndLegal";
-import { createOrder, validateCoupon } from "../lib/api";
+import { createOrder, fetchSavedCheckoutApi, validateCoupon } from "../lib/api";
 import {
   DELIVERY_TIME_SLOTS,
   JAPAN_PREFECTURES,
@@ -10,7 +10,13 @@ import {
   formatCardNumberDisplay,
   formatYen,
 } from "../lib/format";
-import type { CartItem, CouponResult, OrderRecord, PaymentMethod } from "../types";
+import type {
+  CartItem,
+  CouponResult,
+  OrderRecord,
+  PaymentMethod,
+  SavedCheckoutProfile,
+} from "../types";
 import { ReceiptView } from "./ReceiptView";
 
 interface CheckoutDialogProps {
@@ -20,6 +26,7 @@ interface CheckoutDialogProps {
   acquiredCoupons: string[];
   firstCouponEligible: boolean;
   user: { name: string; email: string } | null;
+  savedCheckout: SavedCheckoutProfile | null;
   onClose: () => void;
   onApplyCoupon: (coupon: CouponResult | null) => void;
   onOrderComplete: (order: OrderRecord) => void;
@@ -35,6 +42,7 @@ export function CheckoutDialog({
   acquiredCoupons,
   firstCouponEligible,
   user,
+  savedCheckout,
   onClose,
   onApplyCoupon,
   onOrderComplete,
@@ -60,6 +68,8 @@ export function CheckoutDialog({
   // Payment fields
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("credit_card");
   const [cardFormExpanded, setCardFormExpanded] = useState(false);
+  const [hasServerSavedCard, setHasServerSavedCard] = useState(false);
+  const [hasServerSavedAddress, setHasServerSavedAddress] = useState(false);
   const [cardNumber, setCardNumber] = useState("");
   const [cardName, setCardName] = useState("");
   const [cardExp, setCardExp] = useState("");
@@ -78,6 +88,53 @@ export function CheckoutDialog({
   const [errorMessage, setErrorMessage] = useState("");
   const [completedOrder, setCompletedOrder] = useState<OrderRecord | null>(null);
 
+  const applySavedProfile = (profile: SavedCheckoutProfile | null, fallbackUser: { name: string; email: string } | null) => {
+    if (profile) {
+      setName(profile.customerName || fallbackUser?.name || "");
+      setKana(profile.customerKana || "");
+      setEmail(profile.customerEmail || fallbackUser?.email || "");
+      setPhone(profile.customerPhone || "");
+      setPostalCode(profile.postalCode || "");
+      setPrefecture(profile.prefecture || "東京都");
+      setAddressLine1(profile.addressLine1 || "");
+      setAddressLine2(profile.addressLine2 || "");
+      setDeliveryTime(profile.deliveryTime || DELIVERY_TIME_SLOTS[0]);
+      setPaymentMethod(profile.paymentMethod || "credit_card");
+
+      const formattedCard = profile.cardNumber ? formatCardNumberDisplay(profile.cardNumber) : "";
+      setCardNumber(formattedCard);
+      setCardName(profile.cardName || "");
+      setCardExp(profile.cardExp || "");
+      setCardCsc(profile.cardCsc || "");
+      setInstallments(profile.cardInstallments || "一括払い");
+      setPaypayPhone(profile.paypayPhone || "");
+      setKonbiniStore(profile.konbiniStore || KONBINI_STORES[0]);
+
+      const cardComplete = Boolean(
+        profile.cardNumber &&
+          profile.cardNumber.replace(/\D/g, "").length >= 14 &&
+          profile.cardExp &&
+          profile.cardCsc &&
+          profile.cardName
+      );
+      const addrComplete = Boolean(
+        profile.customerName && profile.postalCode && profile.addressLine1 && profile.customerPhone
+      );
+      setHasServerSavedCard(cardComplete);
+      setHasServerSavedAddress(addrComplete);
+      // Keep card inputs neatly filled; if saved card exists, keep summary card ready so zero re-entry is needed
+      setCardFormExpanded(false);
+    } else {
+      setHasServerSavedCard(false);
+      setHasServerSavedAddress(false);
+      setCardFormExpanded(false);
+      if (fallbackUser) {
+        setName((prev) => prev || fallbackUser.name);
+        setEmail((prev) => prev || fallbackUser.email);
+      }
+    }
+  };
+
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
@@ -85,17 +142,25 @@ export function CheckoutDialog({
       setStep(1);
       setErrorMessage("");
       setCompletedOrder(null);
-      setCardFormExpanded(false);
       setCouponInput(appliedCoupon?.code || "");
       if (user) {
-        setName((prev) => prev || user.name);
-        setEmail((prev) => prev || user.email);
+        // Apply immediately from cached prop, then refresh latest from server
+        applySavedProfile(savedCheckout, user);
+        fetchSavedCheckoutApi()
+          .then((latest) => {
+            if (latest) applySavedProfile(latest, user);
+          })
+          .catch(() => {});
+      } else {
+        setHasServerSavedCard(false);
+        setHasServerSavedAddress(false);
+        setCardFormExpanded(false);
       }
       dlg.showModal();
     } else if (!open && dlg.open) {
       dlg.close();
     }
-  }, [open, user]);
+  }, [open, user, savedCheckout]);
 
   const subtotal = items.reduce((s, i) => s + i.price * i.quantity, 0);
   const discount = appliedCoupon?.valid ? appliedCoupon.discount : 0;
@@ -107,6 +172,13 @@ export function CheckoutDialog({
   const taxIncluded = Math.floor((total * 10) / 110);
   const pointsEarned = Math.floor(Math.max(0, subtotal - discount) / 50);
   const detectedBrand = detectClientCardBrand(cardNumber);
+  const cardDigitsOnly = cardNumber.replace(/\D/g, "");
+  const cardReady =
+    cardDigitsOnly.length >= 14 &&
+    cardDigitsOnly.length <= 16 &&
+    /^(0[1-9]|1[0-2])\/\d{2}$/.test(cardExp.trim()) &&
+    /^\d{3}$/.test(cardCsc.trim()) &&
+    Boolean(cardName.trim());
 
   const handleStep1Submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -116,7 +188,8 @@ export function CheckoutDialog({
       return;
     }
     setStep(2);
-    // Keep credit card entry button visibly presented first on step 2 so user clicks to open card input
+    // If logged in with a saved card, keep it immediately ready without re-entry;
+    // otherwise present the credit card input button first.
     setCardFormExpanded(false);
   };
 
@@ -124,7 +197,7 @@ export function CheckoutDialog({
     const code = codeRaw.trim().toUpperCase();
     if (!code) return;
     setCouponMsg("");
-    const res = await validateCoupon(code, subtotal);
+    const res = await validateCoupon(code, subtotal, email);
     if (res.valid) {
       onApplyCoupon(res);
       setCouponInput(code);
@@ -138,7 +211,7 @@ export function CheckoutDialog({
     e.preventDefault();
     setErrorMessage("");
 
-    if (paymentMethod === "credit_card" && !cardFormExpanded) {
+    if (paymentMethod === "credit_card" && !cardFormExpanded && !(hasServerSavedCard && cardReady)) {
       setCardFormExpanded(true);
       setErrorMessage("クレジットカード情報を入力してください。");
       return;
@@ -147,18 +220,22 @@ export function CheckoutDialog({
     if (paymentMethod === "credit_card") {
       const digits = cardNumber.replace(/\D/g, "");
       if (digits.length < 14 || digits.length > 16) {
+        setCardFormExpanded(true);
         setErrorMessage("カード番号は14〜16桁の半角数字で入力してください（通常16桁・AMEXは15桁）。");
         return;
       }
       if (!/^(0[1-9]|1[0-2])\/\d{2}$/.test(cardExp.trim())) {
+        setCardFormExpanded(true);
         setErrorMessage("有効期限は MM/YY 形式（例：08/29）で正しく入力してください。");
         return;
       }
       if (!/^\d{3}$/.test(cardCsc.trim())) {
+        setCardFormExpanded(true);
         setErrorMessage("セキュリティコードは3桁の半角数字で入力してください。");
         return;
       }
       if (!cardName.trim()) {
+        setCardFormExpanded(true);
         setErrorMessage("カード名義人を入力してください。");
         return;
       }
@@ -171,9 +248,8 @@ export function CheckoutDialog({
 
     setSubmitting(true);
     try {
-      // Brief authentic authorization delay for credit card / PayPay
       if (paymentMethod === "credit_card" || paymentMethod === "paypay") {
-        await new Promise((r) => setTimeout(r, 550));
+        await new Promise((r) => setTimeout(r, 450));
       }
 
       const order = await createOrder({
@@ -211,10 +287,12 @@ export function CheckoutDialog({
         },
       });
 
-      // Clear sensitive card inputs from client memory immediately
-      setCardNumber("");
-      setCardExp("");
-      setCardCsc("");
+      // Clear card inputs from client state for guest orders; logged-in users retain server-synced profile
+      if (!user) {
+        setCardNumber("");
+        setCardExp("");
+        setCardCsc("");
+      }
       setCompletedOrder(order);
       setStep(3);
       onOrderComplete(order);
@@ -257,9 +335,14 @@ export function CheckoutDialog({
         {step === 3 && completedOrder ? (
           <div>
             <div className="alert-box success no-print" style={{ marginBottom: "1.25rem" }}>
-              ご注文を承りました。確認メールを <strong>{completedOrder.customer.email}</strong> 宛にお送りいたしました。ご注文番号（
+              ご注文を承りました。確認通知を <strong>{completedOrder.customer.email}</strong> 宛にお送りいたしました。ご注文番号（
               <strong className="mono">{completedOrder.orderNumber}</strong>
               ）は「ご注文照会」ページでもいつでもご確認いただけます。
+              {user && (
+                <div style={{ marginTop: "0.4rem", fontSize: "12.5px" }}>
+                  ※今回ご入力いただいたお届け先・お支払い情報はGoogleアカウント（{user.email}）へ自動保存されました。次回から再入力不要でスムーズにご注文いただけます（マイページからいつでも変更・削除できます）。
+                </div>
+              )}
             </div>
             <ReceiptView order={completedOrder} showPrintButton />
             <div className="no-print" style={{ marginTop: "1.25rem", display: "flex", justifyContent: "flex-end", gap: "0.75rem" }}>
@@ -285,6 +368,28 @@ export function CheckoutDialog({
               {step === 1 && (
                 <form id="checkout-step1-form" onSubmit={handleStep1Submit} className="checkout-card" noValidate={false}>
                   <h2>お客様情報・お届け先</h2>
+
+                  {user && (
+                    <div
+                      className="alert-box success"
+                      style={{ marginBottom: "1.1rem", fontSize: "12.5px", lineHeight: 1.7 }}
+                    >
+                      {hasServerSavedAddress ? (
+                        <>
+                          <strong>Googleアカウント保存情報を自動入力しました</strong>（{user.email}）
+                          <br />
+                          お届け先およびお支払い情報はサーバーへ自動保存されています。このまま次へ進むか、必要に応じて修正してください。
+                        </>
+                      ) : (
+                        <>
+                          <strong>Googleアカウント連携中（{user.email}）</strong>
+                          <br />
+                          今回ご入力いただいたお届け先・お支払い情報（クレジットカード含む）はサーバーへ全自動保存され、次回から再入力不要になります。
+                        </>
+                      )}
+                    </div>
+                  )}
+
                   <div className="form-grid">
                     <div className="field">
                       <label htmlFor="co-name">
@@ -374,7 +479,7 @@ export function CheckoutDialog({
                       <label htmlFor="co-postal">
                         郵便番号 <span className="req-badge">必須</span>
                       </label>
-                      <span id="co-postal-hint" className="field-hint">形式：153-0042（7桁）</span>
+                      <span id="co-postal-hint" className="field-hint">形式：150-0002（7桁）</span>
                       <input
                         id="co-postal"
                         name="postal-code"
@@ -383,20 +488,20 @@ export function CheckoutDialog({
                         autoComplete="shipping postal-code"
                         inputMode="numeric"
                         pattern="[0-9]{3}-?[0-9]{4}"
-                        placeholder="153-0042"
+                        placeholder="150-0002"
                         aria-describedby="co-postal-hint"
                         data-error="co-postal-error"
                         value={postalCode}
                         onChange={(e) => setPostalCode(e.target.value)}
                       />
-                      <div id="co-postal-error" className="field-error">7桁の郵便番号を入力してください（例：153-0042）。</div>
+                      <div id="co-postal-error" className="field-error">7桁の郵便番号を入力してください（例：150-0002）。</div>
                     </div>
 
                     <div className="field">
                       <label htmlFor="co-pref">
                         都道府県 <span className="req-badge">必須</span>
                       </label>
-                      <span id="co-pref-hint" className="field-hint">沖縄県・離島は送料が異なります</span>
+                      <span id="co-pref-hint" className="field-hint">沖縄県・離島は通常送料が異なります（¥3,000以上で無料）</span>
                       <select
                         id="co-pref"
                         name="address-level1"
@@ -504,9 +609,9 @@ export function CheckoutDialog({
                           style={{ width: "auto", marginTop: "0.2rem" }}
                         />
                         <span>
-                          <strong>Mono FIELD オリジナル化粧箱ギフト梱包（+¥550 税込）</strong>
+                          <strong>Mono FIELD ギフト梱包（+¥550 税込）</strong>
                           <span style={{ display: "block", fontSize: "12px", color: "var(--ink-muted)", fontWeight: 400 }}>
-                            金額記載のない納品書を同梱し、専用の無地グレー化粧箱・スリーブでお包みします。
+                            金額記載のない納品書を同梱し、専用のギフト包装にてお届けします。
                           </span>
                         </span>
                       </label>
@@ -560,10 +665,38 @@ export function CheckoutDialog({
 
                       {paymentMethod === "credit_card" && (
                         <div className="payment-option-panel">
-                          {!cardFormExpanded ? (
+                          {hasServerSavedCard && cardReady && !cardFormExpanded ? (
+                            <div style={{ paddingTop: "0.8rem" }}>
+                              <div className="saved-card-box">
+                                <div>
+                                  <div className="eyebrow" style={{ color: "var(--accent-moss)" }}>
+                                    GOOGLE ACCOUNT SAVED CARD — 再入力不要
+                                  </div>
+                                  <div className="mono" style={{ fontWeight: 600, fontSize: "14px", marginTop: "0.2rem" }}>
+                                    {detectedBrand || "クレジットカード"} •••• •••• •••• {cardDigitsOnly.slice(-4)}
+                                  </div>
+                                  <div style={{ fontSize: "12px", color: "var(--ink-secondary)", marginTop: "0.2rem" }}>
+                                    名義：{cardName} ／ 有効期限：<span className="mono">{cardExp}</span> ／ {installments} ／ CSC入力済
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => setCardFormExpanded(true)}
+                                >
+                                  カード情報を変更
+                                </button>
+                              </div>
+                              <p style={{ margin: "0.55rem 0 0", fontSize: "12px", color: "var(--ink-muted)" }}>
+                                ※サーバー保存済みのカード情報が自動適用されています。規約同意のうえそのまま「注文を確定する」を押せます。
+                              </p>
+                            </div>
+                          ) : !cardFormExpanded ? (
                             <div style={{ paddingTop: "0.75rem" }}>
                               <p style={{ margin: "0 0 0.85rem", fontSize: "12.5px", color: "var(--ink-secondary)" }}>
-                                TLS 1.3暗号化通信およびEMV 3-Dセキュア2.0に対応した安全なフォームにて決済を承ります。カード番号は当社サーバーに保持されません。
+                                {user
+                                  ? "TLS 1.3暗号化通信で決済を承ります。Googleアカウントでログイン中のため、ご入力いただいたカード情報は次回再入力不要となるようアカウント領域へ自動保存されます（マイページからいつでも削除可能）。"
+                                  : "TLS 1.3暗号化通信で決済を承ります。ゲスト購入では入力されたカード番号をサーバーへ保持いたしません。"}
                               </p>
                               <button
                                 type="button"
@@ -579,6 +712,11 @@ export function CheckoutDialog({
                             </div>
                           ) : (
                             <div style={{ paddingTop: "0.85rem" }}>
+                              {user && (
+                                <p style={{ margin: "0 0 0.8rem", fontSize: "12px", color: "var(--accent-moss)" }}>
+                                  ※入力内容は注文確定時にGoogleアカウントへ自動保存され、次回から再入力不要になります。
+                                </p>
+                              )}
                               <div className="form-grid">
                                 <div className="field field-full">
                                   <label htmlFor="cc-number">
@@ -736,7 +874,7 @@ export function CheckoutDialog({
                           </p>
                           <div className="field">
                             <label htmlFor="paypay-phone">PayPay登録携帯電話番号（任意・連携確認用）</label>
-                            <span id="paypay-phone-hint" className="field-hint">未入力でもPayPayアプリ決済として進められます</span>
+                            <span id="paypay-phone-hint" className="field-hint">未入力でもPayPay決済として進められます</span>
                             <input
                               id="paypay-phone"
                               type="tel"
@@ -791,7 +929,7 @@ export function CheckoutDialog({
                             </dl>
                           </div>
                           <p style={{ margin: "0.65rem 0 0", fontSize: "12px", color: "var(--ink-muted)" }}>
-                            ※振込手数料はお客様ご負担となります。ご入金確認後、1〜2営業日以内に千葉センターより発送いたします。
+                            ※振込手数料はお客様ご負担となります。ご入金確認後、1〜2営業日以内に発送いたします。
                           </p>
                         </div>
                       )}
@@ -944,7 +1082,13 @@ export function CheckoutDialog({
                     <img
                       src={item.imageUrl}
                       alt={item.name}
-                      style={{ width: "52px", height: "42px", objectFit: "cover", border: "1px solid var(--border-hairline)" }}
+                      style={{
+                        width: "52px",
+                        height: "52px",
+                        objectFit: "contain",
+                        background: "#fff",
+                        border: "1px solid var(--border-hairline)",
+                      }}
                     />
                     <div>
                       <div style={{ fontWeight: 600, lineHeight: 1.35 }}>{item.name}</div>
@@ -1046,7 +1190,7 @@ export function CheckoutDialog({
                 </div>
                 {giftFee > 0 && (
                   <div className="summary-line">
-                    <span>ギフト化粧箱</span>
+                    <span>ギフト梱包料</span>
                     <span className="mono">{formatYen(giftFee)}</span>
                   </div>
                 )}

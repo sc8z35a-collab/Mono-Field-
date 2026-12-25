@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { CartDrawer } from "./components/CartDrawer";
 import { CheckoutDialog } from "./components/CheckoutDialog";
 import { CookieDialog, type CookiePrefs } from "./components/CookieDialog";
@@ -19,6 +19,7 @@ import { CompanyPage } from "./pages/CompanyPage";
 import { LegalPages, type LegalSlug } from "./pages/LegalPages";
 import { OrdersPage } from "./pages/OrdersPage";
 import { ProductDetailPage } from "./pages/ProductDetailPage";
+import { RankingPage } from "./pages/RankingPage";
 import { StorefrontPage } from "./pages/StorefrontPage";
 import { SupportPage } from "./pages/SupportPage";
 import type {
@@ -28,6 +29,7 @@ import type {
   OrderRecord,
   Product,
   ProductVariant,
+  SavedCheckoutProfile,
 } from "./types";
 
 const CART_STORAGE_KEY = "monofield_cart_v2";
@@ -54,6 +56,7 @@ export function App() {
   // Google Auth (Firebase Auth -> D1 Session) & Account State
   const [user, setUser] = useState<AuthUser | null>(null);
   const [wishlistIds, setWishlistIds] = useState<string[]>([]);
+  const [savedCheckout, setSavedCheckout] = useState<SavedCheckoutProfile | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState("");
   const [needsStandaloneAuth, setNeedsStandaloneAuth] = useState(false);
@@ -112,6 +115,7 @@ export function App() {
     setUser(me.user);
     setWishlistIds(me.wishlistIds || []);
     setServerFirstEligible(me.firstCouponEligible);
+    setSavedCheckout(me.savedCheckout || null);
   }, []);
 
   useEffect(() => {
@@ -152,9 +156,27 @@ export function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
+  // Precompute overall & category sales ranks for PDP badges
+  const rankLookup = useMemo(() => {
+    const sorted = [...products].sort(
+      (a, b) => b.salesCount - a.salesCount || b.avgRating - a.avgRating || a.sortOrder - b.sortOrder
+    );
+    const overall = new Map<string, number>();
+    const category = new Map<string, number>();
+    const catCounters = new Map<string, number>();
+    sorted.forEach((p, idx) => {
+      overall.set(p.id, idx + 1);
+      const nextCatRank = (catCounters.get(p.category) || 0) + 1;
+      catCounters.set(p.category, nextCatRank);
+      category.set(p.id, nextCatRank);
+    });
+    return { overall, category };
+  }, [products]);
+
   // Keep page <title> accurately synchronized per route
   useEffect(() => {
     if (path === "/") document.title = "Mono FIELD | 公式オンラインストア";
+    else if (path === "/ranking") document.title = "売上ランキング | Mono FIELD";
     else if (path.startsWith("/products/")) {
       const id = path.replace("/products/", "");
       const found = products.find((p) => p.id === id);
@@ -167,7 +189,7 @@ export function App() {
     else if (path === "/legal/terms") document.title = "ご利用規約 | Mono FIELD";
     else if (path === "/legal/privacy") document.title = "プライバシーポリシー | Mono FIELD";
     else if (path === "/legal/returns") document.title = "返品・交換・1年間店舗保証 | Mono FIELD";
-    else if (path === "/legal/shipping") document.title = "配送・送料・お支払いガイド | Mono FIELD";
+    else if (path === "/legal/shipping") document.title = "ご利用ガイド（配送・決済・クーポン） | Mono FIELD";
   }, [path, products]);
 
   const navigate = useCallback((nextUrl: string) => {
@@ -195,6 +217,7 @@ export function App() {
         setUser(result.authMe.user);
         setWishlistIds(result.authMe.wishlistIds || []);
         setServerFirstEligible(result.authMe.firstCouponEligible);
+        setSavedCheckout(result.authMe.savedCheckout || null);
         showToast(`${result.authMe.user.name} 様のGoogleアカウントでログインしました。`);
       } else if (result.error) {
         setAuthError(result.error);
@@ -213,6 +236,7 @@ export function App() {
     await signOutGoogleFirebase();
     setUser(null);
     setWishlistIds([]);
+    setSavedCheckout(null);
     setAuthError("");
     showToast("Googleアカウントからログアウトしました。");
     if (path === "/account") {
@@ -334,6 +358,18 @@ export function App() {
   const cartCount = cart.reduce((s, i) => s + i.quantity, 0);
 
   const renderPage = () => {
+    if (path === "/ranking") {
+      return (
+        <RankingPage
+          products={products}
+          wishlistIds={wishlistIds}
+          onToggleWishlist={handleToggleWishlist}
+          onNavigate={navigate}
+          onAddToCart={handleAddToCart}
+          onBuyNow={handleBuyNow}
+        />
+      );
+    }
     if (path.startsWith("/products/")) {
       const productId = path.replace("/products/", "").replace(/\/$/, "");
       return (
@@ -341,6 +377,8 @@ export function App() {
           productId={productId}
           wishlistIds={wishlistIds}
           isAuthenticated={Boolean(user)}
+          overallRank={rankLookup.overall.get(productId)}
+          categoryRank={rankLookup.category.get(productId)}
           onToggleWishlist={handleToggleWishlist}
           onNavigate={navigate}
           onAddToCart={handleAddToCart}
@@ -359,6 +397,7 @@ export function App() {
           onNavigate={navigate}
           onGoogleLogin={handleGoogleLogin}
           onLogout={handleLogout}
+          onSavedCheckoutChanged={setSavedCheckout}
           onToggleWishlist={handleToggleWishlist}
           onAddToCart={handleAddToCart}
           onBuyNow={handleBuyNow}
@@ -436,6 +475,7 @@ export function App() {
         acquiredCoupons={acquiredCoupons}
         firstCouponEligible={firstCouponEligible}
         user={user}
+        savedCheckout={savedCheckout}
         onClose={() => setCheckoutOpen(false)}
         onApplyCoupon={setAppliedCoupon}
         onOrderComplete={handleOrderComplete}

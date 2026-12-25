@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
+import { Stars } from "../components/Stars";
 import { COMPANY } from "../data/companyAndLegal";
 import { formatJapaneseDate, formatYen } from "../lib/format";
 import type { Product, ProductVariant } from "../types";
-import { Stars } from "../components/Stars";
 
 interface StorefrontPageProps {
   products: Product[];
@@ -17,7 +17,7 @@ interface StorefrontPageProps {
   onBuyNow: (product: Product, variant: ProductVariant, qty: number) => void;
 }
 
-const HERO_PICK_IDS = ["p07-hx100a", "p14-speaker", "p22-midot-120w", "p29-shera-vase"];
+const HERO_PICK_IDS = ["p07-hx100a", "p36-shera-airduster", "p37-midot-3in1", "p41-tbell-bone"];
 
 export function StorefrontPage({
   products,
@@ -35,6 +35,7 @@ export function StorefrontPage({
   const [selectedBrand, setSelectedBrand] = useState("すべて");
   const [sortBy, setSortBy] = useState("recommended");
   const [query, setQuery] = useState("");
+  const [rankingTab, setRankingTab] = useState("総合");
 
   const categories = useMemo(() => {
     const counts = new Map<string, number>();
@@ -62,6 +63,20 @@ export function StorefrontPage({
     return picks.length === 4 ? picks : products.slice(0, 4);
   }, [products]);
 
+  const rankedOverall = useMemo(() => {
+    return [...products].sort(
+      (a, b) => b.salesCount - a.salesCount || b.avgRating - a.avgRating || a.sortOrder - b.sortOrder
+    );
+  }, [products]);
+
+  const rankingPreviewItems = useMemo(() => {
+    const pool =
+      rankingTab === "総合"
+        ? rankedOverall
+        : rankedOverall.filter((p) => p.category === rankingTab);
+    return pool.slice(0, 6);
+  }, [rankedOverall, rankingTab]);
+
   const filteredProducts = useMemo(() => {
     const q = query.trim().toLowerCase();
     let list = products.filter((p) => {
@@ -79,7 +94,9 @@ export function StorefrontPage({
     });
 
     list = [...list];
-    if (sortBy === "reviews") list.sort((a, b) => b.reviewCount - a.reviewCount);
+    if (sortBy === "ranking") {
+      list.sort((a, b) => b.salesCount - a.salesCount || b.avgRating - a.avgRating);
+    } else if (sortBy === "reviews") list.sort((a, b) => b.reviewCount - a.reviewCount);
     else if (sortBy === "rating") list.sort((a, b) => b.avgRating - a.avgRating);
     else if (sortBy === "price_asc") list.sort((a, b) => a.price - b.price);
     else if (sortBy === "price_desc") list.sort((a, b) => b.price - a.price);
@@ -114,20 +131,23 @@ export function StorefrontPage({
         <div className="container">
           <div className="hero-grid">
             <div className="hero-copy">
-              <div className="eyebrow">ONLINE SELECT EC STORE — TOKYO SHIBUYA / EST. 2023</div>
+              <div className="eyebrow">MONO FIELD — OFFICIAL ONLINE SELECT STORE</div>
               <h1 className="hero-title">
                 暮らしと仕事の定番を、
                 <br />
                 確かな検品と適正価格で。
               </h1>
               <p className="hero-lead">
-                株式会社Mono FIELDは、オーディオ・GaN充電器・次世代半固体モバイルバッテリー・記録メディアからSHERA生活日用品まで、自社検証を通過した全{products.length || 35}品目を千葉湾岸自社管理拠点より全国へお届けするオンライン専門ECショップです。
+                株式会社Mono FIELDは、オーディオ・GaN充電器・モバイルバッテリー・PC周辺機器・記録メディアから生活家電・SHERA日用品まで、実機検証と法令適合確認を通過した定番アイテムを適正価格でお届けするオンライン専門のセレクトECストアです。
               </p>
               <div className="hero-actions">
                 <a href="#collection" className="btn btn-primary">
-                  全商品ラインナップを見る（{products.length || 35}品目）
+                  商品ラインナップを見る
                 </a>
-                <button type="button" className="btn btn-secondary" onClick={() => onNavigate("/company")}>
+                <button type="button" className="btn btn-secondary" onClick={() => onNavigate("/ranking")}>
+                  売上ランキングを見る
+                </button>
+                <button type="button" className="btn btn-ghost" onClick={() => onNavigate("/company")}>
                   会社概要・運営体制
                 </button>
               </div>
@@ -209,15 +229,158 @@ export function StorefrontPage({
         </div>
       </section>
 
-      {/* Full 35-Product Catalog */}
+      {/* Live Sales Ranking Showcase */}
+      {!loading && rankedOverall.length > 0 && (
+        <section id="ranking-preview" className="section section-bordered" aria-labelledby="store-ranking-heading">
+          <div className="container">
+            <div className="section-header">
+              <div>
+                <div className="eyebrow">BEST SELLERS — LIVE SALES RANKING</div>
+                <h2 id="store-ranking-heading" className="section-title">
+                  売上ランキング
+                </h2>
+                <p className="section-subtitle">
+                  ご注文実績をもとに自動集計している売れ筋アイテムです。カテゴリー別の人気定番品を比較いただけます。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => onNavigate("/ranking")}
+              >
+                ランキングをすべて見る →
+              </button>
+            </div>
+
+            <div className="filter-pills" role="group" aria-label="売上ランキング カテゴリー切替" style={{ marginBottom: "1.5rem" }}>
+              <button
+                type="button"
+                className="filter-pill"
+                aria-pressed={rankingTab === "総合"}
+                onClick={() => setRankingTab("総合")}
+              >
+                総合 TOP 6
+              </button>
+              {categories
+                .filter((c) => c.label !== "すべて")
+                .map((cat) => (
+                  <button
+                    key={cat.label}
+                    type="button"
+                    className="filter-pill"
+                    aria-pressed={rankingTab === cat.label}
+                    onClick={() => setRankingTab(cat.label)}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+            </div>
+
+            <div className="ranking-grid">
+              {rankingPreviewItems.map((product, idx) => {
+                const rank = idx + 1;
+                const rankClass = rank === 1 ? "rank-1" : rank === 2 ? "rank-2" : rank === 3 ? "rank-3" : "rank-other";
+                const defaultVariant = product.variants[0];
+                const isWishlisted = wishlistIds.includes(product.id);
+                const points = Math.floor(product.price / 50);
+
+                return (
+                  <article key={product.id} className="product-card ranking-card">
+                    <div
+                      className="product-card-media"
+                      onClick={() => onNavigate(`/products/${product.id}`)}
+                    >
+                      <img src={product.imageUrl} alt={product.name} loading="lazy" />
+                      <span className={`rank-badge ${rankClass}`}>
+                        {rank}位
+                      </span>
+                      <button
+                        type="button"
+                        className={`wishlist-heart-btn ${isWishlisted ? "active" : ""}`}
+                        aria-pressed={isWishlisted}
+                        aria-label={
+                          isWishlisted
+                            ? `${product.name} を欲しいものリストから削除`
+                            : `${product.name} を欲しいものリストに追加`
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleWishlist(product.id);
+                        }}
+                      >
+                        <span aria-hidden="true" style={{ fontSize: "17px", lineHeight: 1 }}>
+                          {isWishlisted ? "♥" : "♡"}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="product-card-body">
+                      <div className="product-card-cat">
+                        <span>{product.category}</span>
+                        <span className="mono">{product.brand || product.sku}</span>
+                      </div>
+
+                      <h3 className="product-card-title">
+                        <button type="button" onClick={() => onNavigate(`/products/${product.id}`)}>
+                          {product.name}
+                        </button>
+                      </h3>
+
+                      <button
+                        type="button"
+                        onClick={() => onNavigate(`/products/${product.id}#reviews`)}
+                        className="rating-inline"
+                        style={{ background: "none", border: "none", padding: 0, width: "fit-content" }}
+                      >
+                        <Stars rating={product.avgRating} />
+                        <span className="rating-score">{product.avgRating.toFixed(2)}</span>
+                        <span className="rating-count">（口コミ {product.reviewCount}件）</span>
+                      </button>
+
+                      <div className="product-card-footer">
+                        <div className="price-row">
+                          <div className="price-main">
+                            {formatYen(product.price)}
+                            <span className="price-tax">税込</span>
+                          </div>
+                          <span className="points-chip">{points.toLocaleString("ja-JP")} pt</span>
+                        </div>
+
+                        <div className="product-card-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => onAddToCart(product, defaultVariant, 1, true)}
+                          >
+                            カートに追加
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => onBuyNow(product, defaultVariant, 1)}
+                          >
+                            今すぐ購入
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Full Product Catalog */}
       <section id="collection" className="section section-bordered">
         <div className="container">
           <div className="section-header">
             <div>
               <div className="eyebrow">ALL PRODUCTS CATALOG</div>
-              <h2 className="section-title">取扱商品一覧（全{products.length || 35}品目）</h2>
+              <h2 className="section-title">取扱商品一覧</h2>
               <p className="section-subtitle">
-                全品消費税込みの総額表示です。各商品ページにてスペック写真・特長詳細と、発売以降に寄せられた購入者レビューを全件公開しています。
+                全品消費税込みの総額表示です。各商品ページにて仕様写真・製品詳細と、発売以降に寄せられた購入者レビューを全件公開しています。
               </p>
             </div>
             <div className="mono" style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>
@@ -280,6 +443,7 @@ export function StorefrontPage({
                 onChange={(e) => setSortBy(e.target.value)}
               >
                 <option value="recommended">おすすめ順</option>
+                <option value="ranking">売上ランキング順（人気順）</option>
                 <option value="reviews">口コミ件数が多い順</option>
                 <option value="rating">評価が高い順</option>
                 <option value="newest">発売日が新しい順</option>
@@ -441,13 +605,13 @@ export function StorefrontPage({
           <div className="section-header">
             <div>
               <div className="eyebrow">MONO FIELD EC STANDARDS</div>
-              <h2 className="section-title">オンライン専門ECとしての4つの品質基準</h2>
+              <h2 className="section-title">オンライン専門ECとしての品質基準</h2>
               <p className="section-subtitle">
-                実店舗コストを抑えたオンライン専業体制により、検品品質・当日出荷・国内サポートへ投資しています。
+                実店舗コストを抑えたオンライン専業体制により、法令適合確認・検品品質・当日出荷・国内直通サポートへ投資しています。
               </p>
             </div>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => onNavigate("/company")}>
-              会社概要・取扱ブランドを見る
+              会社概要・法令遵守体制を見る
             </button>
           </div>
 
@@ -463,7 +627,7 @@ export function StorefrontPage({
         </div>
       </section>
 
-      {/* Authorized Brand Portfolio & Chiba Fulfillment Overview */}
+      {/* Authorized Brand Portfolio */}
       <section className="section">
         <div className="container">
           <div className="section-header">
@@ -471,7 +635,7 @@ export function StorefrontPage({
               <div className="eyebrow">CURATED BRAND LINEUP</div>
               <h2 className="section-title">正規取扱ブランド・カテゴリー体制</h2>
               <p className="section-subtitle">
-                すべての電気製品・無線機器でPSEおよび技適表示を確認のうえ、千葉湾岸センターから出荷しています。
+                電気用品安全法（PSE）・電波法（技適）・食品衛生法などの国内基準に適合した正規流通品のみを取り扱っています。
               </p>
             </div>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => onNavigate("/support")}>
@@ -496,21 +660,21 @@ export function StorefrontPage({
         <div className="container">
           <div className="trust-grid">
             <div className="trust-item">
-              <h3>税込3,000円以上で国内送料無料</h3>
-              <p>千葉湾岸フルフィルメントセンターよりヤマト運輸宅急便で発送。平日14時迄の決済完了で当日出荷。</p>
+              <h3>税込3,000円以上で全国送料無料</h3>
+              <p>ヤマト運輸宅急便で全国へお届け。平日14時までの決済完了で当日出荷に対応しています。</p>
             </div>
             <div className="trust-item">
-              <h3>50円で1ポイント＆4種決済対応</h3>
-              <p>クレジットカード・PayPay・銀行振込（三菱UFJ銀行）・コンビニ支払い対応。Googleログインで履歴・ポイント自動連携。</p>
+              <h3>Googleログインで再入力不要＆ポイント連携</h3>
+              <p>4種決済・50円＝1pt還元。ログイン購入ならお届け先や決済情報・履歴・欲しいものリストを自動保存します。</p>
             </div>
             <div className="trust-item">
-              <h3>30日間未使用返品 &amp; 1年間製品保証</h3>
+              <h3>30日間未使用返品 &amp; 1年間国内店舗保証</h3>
               <p>未開封・未使用品は到着後30日以内の返品に対応。初期不良（14日以内）は当社送料負担で即時交換。</p>
             </div>
             <div className="trust-item">
-              <h3>渋谷本社オペレーター直通サポート</h3>
+              <h3>自社専任オペレーター直通サポート</h3>
               <p>
-                TEL <span className="mono">{COMPANY.contact.supportPhone}</span>（平日10:00〜18:00）。仕様確認から交換・領収書発行まで自社対応。
+                TEL <span className="mono">{COMPANY.contact.supportPhone}</span>（平日10:00〜18:00）。仕様確認から交換・領収書発行まで一貫対応。
               </p>
             </div>
           </div>
