@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { COMPANY } from "../data/companyAndLegal";
 import type { AuthUser } from "../types";
 
@@ -50,6 +50,14 @@ export function Header({
   const [mobileOpen, setMobileOpen] = useState(false);
   const [localQuery, setLocalQuery] = useState(searchQuery);
   const [localCat, setLocalCat] = useState(searchCategory);
+
+  useEffect(() => {
+    setLocalQuery(searchQuery);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setLocalCat(searchCategory);
+  }, [searchCategory]);
 
   const isCurrent = (path: string) => {
     if (path === "/") return currentPath === "/" || currentPath.startsWith("/products/");

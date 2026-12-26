@@ -1495,20 +1495,25 @@ button {
 }
 
 .review-bar-track {
-  height: 10px;
-  background: var(--bg-stone);
-  border: 1px solid transparent;
+  display: block;
+  width: 100%;
+  height: 11px;
+  background: #e9ecef;
+  border: 1px solid #d5d9d9;
+  border-radius: 999px;
   overflow: hidden;
 }
 
 .review-bar-fill {
+  display: block;
   height: 100%;
-  background: var(--ink-primary);
+  background: #de7921;
+  border-radius: 999px;
   transition: width 0.3s ease;
 }
 
 .review-bar-row.active .review-bar-fill {
-  background: var(--accent-amber);
+  background: #c45500;
 }
 
 .review-controls {
@@ -1778,6 +1783,7 @@ dialog.drawer-dialog[open] {
   width: min(460px, 100vw);
   height: 100dvh;
   max-height: 100dvh;
+  overflow: hidden;
   background: var(--bg-surface);
   border-left: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-panel);
@@ -1790,6 +1796,7 @@ dialog.modal-dialog[open] {
   margin: auto;
   width: min(960px, calc(100vw - 2rem));
   max-height: calc(100dvh - 2.5rem);
+  overflow: hidden;
   background: var(--bg-paper);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-panel);
@@ -1837,7 +1844,8 @@ dialog.modal-dialog.modal-sm[open] {
 .dialog-body {
   padding: 1.5rem;
   overflow-y: auto;
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .dialog-footer {
@@ -1845,6 +1853,21 @@ dialog.modal-dialog.modal-sm[open] {
   background: var(--bg-surface);
   border-top: 1px solid var(--border-hairline);
   flex-shrink: 0;
+  position: relative;
+  z-index: 2;
+  box-shadow: 0 -4px 12px rgba(15, 23, 42, 0.06);
+}
+
+.cart-coupon-error {
+  margin-top: 0.55rem;
+  padding: 0.55rem 0.7rem;
+  background: #fef2f2;
+  border: 1px solid #f5c2c7;
+  border-radius: 4px;
+  color: #b12704;
+  font-size: 12px;
+  line-height: 1.55;
+  word-break: break-word;
 }
 
 /* ---------- Cart Drawer Internals ---------- */
@@ -3526,7 +3549,11 @@ dialog.modal-dialog.modal-sm[open] {
 .ec-subnav {
   background: var(--ec-slate);
   color: #ffffff;
-  font-size: 12.5px;
+  font-size: 12px;
+}
+
+.ec-subnav .container {
+  max-width: 1480px;
 }
 
 .ec-subnav-inner {
@@ -3540,7 +3567,9 @@ dialog.modal-dialog.modal-sm[open] {
 .ec-subnav-links {
   display: flex;
   align-items: center;
-  gap: 0.15rem;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 0.1rem;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -3554,9 +3583,10 @@ dialog.modal-dialog.modal-sm[open] {
   border: 1px solid transparent;
   border-radius: 4px;
   color: #ffffff;
-  padding: 0.35rem 0.62rem;
-  font-size: 12.5px;
+  padding: 0.34rem 0.52rem;
+  font-size: 12px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ec-subnav-link:hover,
@@ -3569,13 +3599,14 @@ dialog.modal-dialog.modal-sm[open] {
 .ec-subnav-meta {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  flex-shrink: 0;
+  gap: 0.65rem;
   font-size: 11.5px;
   color: #febd69;
   white-space: nowrap;
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 1400px) {
   .ec-subnav-meta {
     display: none;
   }
@@ -4379,5 +4410,260 @@ html[data-muse-mode="on"] body {
   font-weight: 700;
   margin: 0.4rem 0;
 }
+
+/* ---------- All-Category Bento Grid ---------- */
+.ec-bento-grid.ec-category-grid {
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+}
+
+/* ---------- SOLD OUT & Single Variant & PDP Shipping Forecast ---------- */
+.sold-out-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.55rem;
+  border-radius: 4px;
+  background: #475569;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.single-variant-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.42rem 0.78rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-stone);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.pdp-shipping-forecast {
+  margin: 0.9rem 0 1rem;
+  padding: 0.85rem 1rem;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-left: 4px solid var(--ec-teal, #007185);
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-primary);
+}
+
+/* ---------- Post-Order Tracking Stepper, Tracking Box & RMA ---------- */
+.order-stepper {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.45rem;
+  margin: 1rem 0 1.25rem;
+  padding: 0.9rem 0.75rem;
+  background: #f8fafc;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+}
+
+.order-step {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.35rem;
+  position: relative;
+  color: var(--ink-muted);
+}
+
+.order-step-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  background: #e2e8f0;
+  color: #475569;
+  border: 2px solid #cbd5e1;
+}
+
+.order-step.done {
+  color: var(--ink-primary);
+}
+
+.order-step.done .order-step-dot {
+  background: #067d62;
+  color: #ffffff;
+  border-color: #067d62;
+}
+
+.order-step-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+@media (max-width: 640px) {
+  .order-stepper {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.tracking-box {
+  margin: 0.85rem 0 1rem;
+  padding: 0.85rem 1rem;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.post-order-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 1rem 0;
+  padding: 0.85rem 1rem;
+  background: #f8fafc;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+}
+
+.rma-box {
+  margin: 0.85rem 0;
+  padding: 0.9rem 1rem;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-left: 4px solid #0b5394;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+/* ---------- Commercial Operations Admin Console (/admin) ---------- */
+.admin-layout {
+  padding-top: 1.5rem;
+  padding-bottom: 3rem;
+}
+
+.admin-header-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.15rem 1.35rem;
+  background: #131921;
+  color: #ffffff;
+  border-radius: 10px;
+  margin-bottom: 1.15rem;
+}
+
+.admin-header-bar h1 {
+  margin: 0.15rem 0 0;
+  font-size: 1.28rem;
+  color: #ffffff;
+}
+
+.admin-header-bar .eyebrow {
+  color: #febd69;
+}
+
+.admin-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 1.2rem;
+  border-bottom: 2px solid var(--border-hairline);
+  padding-bottom: 0.65rem;
+}
+
+.admin-tab-btn {
+  background: #ffffff;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  padding: 0.5rem 0.95rem;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.admin-tab-btn:hover {
+  border-color: var(--ec-navy, #131921);
+  color: var(--ink-primary);
+}
+
+.admin-tab-btn.active {
+  background: #131921;
+  border-color: #131921;
+  color: #ffffff;
+}
+
+.admin-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 0.85rem;
+  margin-bottom: 1.25rem;
+}
+
+.admin-kpi-card {
+  background: #ffffff;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 0.95rem 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.admin-kpi-card span {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.admin-kpi-card strong {
+  font-size: 1.35rem;
+  color: var(--ink-primary);
+}
+
+.admin-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .admin-two-col {
+    grid-template-columns: 1fr;
+  }
+}
+
+.admin-order-card {
+  background: #ffffff;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 1rem 1.15rem;
+  margin-bottom: 0.9rem;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--ec-link, #007185);
+  text-decoration: underline;
+  font: inherit;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  color: #c7511f;
+}
+
 
 

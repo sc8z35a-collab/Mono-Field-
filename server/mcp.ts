@@ -162,13 +162,21 @@ export const MCP_TOOLS = [
   },
   {
     name: "orders_lookup",
-    description: "Lookup orders, receipts, and the 2 official emails by orderNumber or customer email.",
+    description: "Lookup orders/tracking/emails, self-cancel eligible pre-shipment order, or submit RMA return/exchange/warranty.",
     inputSchema: {
       type: "object",
       properties: {
+        action: { type: "string", enum: ["lookup", "cancel", "return_request"], default: "lookup" },
         orderNumber: { type: "string" },
         email: { type: "string" },
         includeEmails: { type: "boolean", default: false },
+        reason: { type: "string", description: "For cancel" },
+        requestType: {
+          type: "string",
+          enum: ["defect_exchange", "defect_refund", "customer_return", "warranty_1yr"],
+          description: "For return_request",
+        },
+        reasonDetail: { type: "string", description: "For return_request" },
       },
     },
   },
@@ -596,8 +604,8 @@ async function executeMcpTool(
       let vCode = String(it.variantCode || "");
       let vLabel = String(it.variantLabel || "");
       if (!vCode && pid) {
-        const pRow = await env.DB.prepare("SELECT variants_json FROM products WHERE id = ?")
-          .bind(pid)
+        const pRow = await env.DB.prepare("SELECT variants_json FROM products WHERE id = ? OR slug = ?")
+          .bind(pid, pid)
           .first<{ variants_json: string }>();
         if (pRow?.variants_json) {
           const parsed = JSON.parse(pRow.variants_json) as Array<{ code: string; label: string }>;
@@ -651,8 +659,38 @@ async function executeMcpTool(
     };
   }
 
-  // 7. orders_lookup
+  // 7. orders_lookup (lookup | cancel | return_request)
   if (name === "orders_lookup") {
+    const action = String(args.action || "lookup");
+    if (action === "cancel") {
+      const orderNo = String(args.orderNumber || "").trim().toUpperCase();
+      if (!orderNo) return { text: "error: orderNumber required", isError: true };
+      const { status, data } = await internalApi(
+        env,
+        "POST",
+        `/api/orders/${encodeURIComponent(orderNo)}/cancel`,
+        { email: args.email, reason: args.reason },
+        origin
+      );
+      return { text: JSON.stringify(data), isError: status >= 400 };
+    }
+    if (action === "return_request") {
+      const orderNo = String(args.orderNumber || "").trim().toUpperCase();
+      if (!orderNo) return { text: "error: orderNumber required", isError: true };
+      const { status, data } = await internalApi(
+        env,
+        "POST",
+        `/api/orders/${encodeURIComponent(orderNo)}/returns`,
+        {
+          email: args.email,
+          requestType: args.requestType || "defect_exchange",
+          reasonDetail: args.reasonDetail || "",
+        },
+        origin
+      );
+      return { text: JSON.stringify(data), isError: status >= 400 };
+    }
+
     const qs = new URLSearchParams();
     if (args.orderNumber) qs.set("orderNumber", String(args.orderNumber));
     if (args.email) qs.set("email", String(args.email));
@@ -665,10 +703,14 @@ async function executeMcpTool(
         orders.map((o) => ({
           orderNumber: o.orderNumber,
           date: o.createdAt,
-          status: o.statusLabel,
+          status: o.status,
+          statusLabel: o.statusLabel,
+          trackingNumber: o.trackingNumber || null,
+          carrier: o.carrier || null,
           total: o.total,
           payment: o.paymentMethodLabel,
           points: o.pointsEarned,
+          returnRequests: o.returnRequests || [],
           items: (o.items as Array<{ name: string; quantity: number; lineTotal: number }>).map(
             (i) => `${i.name}x${i.quantity}(¥${i.lineTotal})`
           ),

@@ -34,6 +34,7 @@ interface AccountPageProps {
   onNavigate: (path: string) => void;
   onGoogleLogin: () => void;
   onLogout: () => void;
+  onRefreshAuth?: () => void;
   onSavedCheckoutChanged: (profile: SavedCheckoutProfile | null) => void;
   onToggleWishlist: (productId: string) => Promise<void>;
   onAddToCart: (product: Product, variant: ProductVariant, qty: number, openCart?: boolean) => void;
@@ -50,6 +51,7 @@ export function AccountPage({
   onNavigate,
   onGoogleLogin,
   onLogout,
+  onRefreshAuth,
   onSavedCheckoutChanged,
   onToggleWishlist,
   onAddToCart,
@@ -364,9 +366,10 @@ export function AccountPage({
                     <div className="product-grid">
                       {overview.wishlist.map((p) => {
                         const defVar = p.variants[0];
+                        const pPath = `/products/${p.slug || p.id}`;
                         return (
                           <article key={p.id} className="product-card">
-                            <div className="product-card-media" onClick={() => onNavigate(`/products/${p.id}`)}>
+                            <div className="product-card-media" onClick={() => onNavigate(pPath)}>
                               <img src={p.imageUrl} alt={p.name} />
                               <span className="product-card-sku">{p.brand || p.sku}</span>
                               <button
@@ -383,7 +386,7 @@ export function AccountPage({
                             </div>
                             <div className="product-card-body">
                               <h3 className="product-card-title">
-                                <button type="button" onClick={() => onNavigate(`/products/${p.id}`)}>
+                                <button type="button" onClick={() => onNavigate(pPath)}>
                                   {p.name}
                                 </button>
                               </h3>
@@ -400,13 +403,15 @@ export function AccountPage({
                                 <button
                                   type="button"
                                   className="btn btn-secondary btn-sm"
+                                  disabled={p.stock <= 0}
                                   onClick={() => onAddToCart(p, defVar, 1, true)}
                                 >
-                                  カートに追加
+                                  {p.stock <= 0 ? "在庫切れ" : "カートに追加"}
                                 </button>
                                 <button
                                   type="button"
                                   className="btn btn-primary btn-sm"
+                                  disabled={p.stock <= 0}
                                   onClick={() => onBuyNow(p, defVar, 1)}
                                 >
                                   今すぐ購入
@@ -437,9 +442,10 @@ export function AccountPage({
                       <div className="product-grid">
                         {overview.browsingHistory.map((p) => {
                           const defVar = p.variants[0];
+                          const pPath = `/products/${p.slug || p.id}`;
                           return (
                             <article key={p.id} className="product-card">
-                              <div className="product-card-media" onClick={() => onNavigate(`/products/${p.id}`)}>
+                              <div className="product-card-media" onClick={() => onNavigate(pPath)}>
                                 <img src={p.imageUrl} alt={p.name} />
                                 <span className="product-card-sku">{p.brand || p.sku}</span>
                               </div>
@@ -448,7 +454,7 @@ export function AccountPage({
                                   閲覧日時：{formatJapaneseDateTime(p.viewedAt)}
                                 </div>
                                 <h3 className="product-card-title">
-                                  <button type="button" onClick={() => onNavigate(`/products/${p.id}`)}>
+                                  <button type="button" onClick={() => onNavigate(pPath)}>
                                     {p.name}
                                   </button>
                                 </h3>
@@ -460,13 +466,14 @@ export function AccountPage({
                                   <button
                                     type="button"
                                     className="btn btn-secondary btn-sm"
-                                    onClick={() => onNavigate(`/products/${p.id}`)}
+                                    onClick={() => onNavigate(pPath)}
                                   >
                                     詳細を見る
                                   </button>
                                   <button
                                     type="button"
                                     className="btn btn-primary btn-sm"
+                                    disabled={p.stock <= 0}
                                     onClick={() => onBuyNow(p, defVar, 1)}
                                   >
                                     今すぐ購入
@@ -491,7 +498,25 @@ export function AccountPage({
                   {overview && overview.orders.length > 0 ? (
                     <div style={{ display: "flex", flexDirection: "column", gap: "1.75rem" }}>
                       {overview.orders.map((order) => (
-                        <ReceiptView key={order.orderNumber} order={order} showPrintButton />
+                        <ReceiptView
+                          key={order.orderNumber}
+                          order={order}
+                          showPrintButton
+                          onNavigate={onNavigate}
+                          onOrderUpdated={(updated) => {
+                            setOverview((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    orders: prev.orders.map((o) =>
+                                      o.orderNumber === updated.orderNumber ? updated : o
+                                    ),
+                                  }
+                                : prev
+                            );
+                            onRefreshAuth?.();
+                          }}
+                        />
                       ))}
                     </div>
                   ) : (

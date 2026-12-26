@@ -55,6 +55,8 @@ export function CartDrawer({
   }, [open]);
 
   useEffect(() => {
+    // Clear stale coupon error whenever cart contents or subtotal change
+    setCouponError("");
     if (!appliedCoupon?.code) return;
     if (subtotal === 0) {
       onApplyCoupon(null);
@@ -65,6 +67,7 @@ export function CartDrawer({
       if (cancelled) return;
       if (res.valid) {
         if (res.discount !== appliedCoupon.discount) onApplyCoupon(res);
+        setCouponError("");
       } else {
         onApplyCoupon(null);
         setCouponError(res.message);
@@ -73,7 +76,7 @@ export function CartDrawer({
     return () => {
       cancelled = true;
     };
-  }, [subtotal]);
+  }, [subtotal, items.length]);
 
   const handleApplyCode = async (codeToTry: string) => {
     const trimmed = codeToTry.trim().toUpperCase();
@@ -85,6 +88,7 @@ export function CartDrawer({
       if (res.valid) {
         onApplyCoupon(res);
         setCouponInput(trimmed);
+        setCouponError("");
       } else {
         setCouponError(res.message);
       }
@@ -190,7 +194,7 @@ export function CartDrawer({
               ))}
             </div>
 
-            <div style={{ marginTop: "1.25rem", paddingTop: "1rem", borderTop: "1px solid var(--border-hairline)" }}>
+            <div style={{ marginTop: "1.25rem", paddingTop: "1rem", paddingBottom: "0.75rem", borderTop: "1px solid var(--border-hairline)" }}>
               <label
                 htmlFor="cart-coupon-input"
                 style={{ display: "block", fontSize: "12.5px", fontWeight: 600, marginBottom: "0.5rem" }}
@@ -198,7 +202,7 @@ export function CartDrawer({
                 クーポンの選択・入力（1注文につき1種）
               </label>
 
-              {/* Automatic selectable First-Order ¥150 OFF one-time coupon */}
+              {/* Automatic selectable First-Order ¥150 OFF one-time coupon (ONLY if strictly eligible) */}
               {firstCouponEligible && (
                 <div className="first-coupon-card">
                   <div>
@@ -246,10 +250,14 @@ export function CartDrawer({
                   id="cart-coupon-input"
                   type="text"
                   value={couponInput}
-                  onChange={(e) => setCouponInput(e.target.value)}
-                  placeholder="FIRST150 / MF1000 / MEMBER3"
+                  onChange={(e) => {
+                    setCouponInput(e.target.value);
+                    if (couponError) setCouponError("");
+                  }}
+                  placeholder={firstCouponEligible ? "FIRST150 / MF1000 / MEMBER3" : "MF1000 / MEMBER3"}
                   style={{
                     flex: 1,
+                    minWidth: 0,
                     border: "1px solid var(--border-strong)",
                     padding: "0.5rem 0.7rem",
                     fontSize: "13px",
@@ -265,9 +273,9 @@ export function CartDrawer({
                 </button>
               </div>
               {couponError && (
-                <p style={{ fontSize: "12px", color: "var(--accent-clay)", margin: "0.4rem 0 0" }}>
+                <div className="cart-coupon-error" role="alert">
                   {couponError}
-                </p>
+                </div>
               )}
               {appliedCoupon?.valid && (
                 <div

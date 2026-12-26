@@ -3,18 +3,34 @@
 // Supports server-side auto-saved checkout info for logged-in Google users & live sales rankings
 
 import {
+  executeOrderCancellation,
+  handleAdminRequest,
+  RMA_TYPE_LABELS,
+  type AdminEnv,
+} from "./admin";
+import {
   dispatchOrderOfficialEmails,
+  dispatchRmaStatusEmail,
   getEmailsForOrders,
   type MailEnv,
   type StoredOrderEmail,
 } from "./email";
 import { handleMcpRequest } from "./mcp";
+import {
+  applySecurityHeaders,
+  checkRateLimit,
+  getClientIp,
+  verifyCsrfOrigin,
+  writeAuditLog,
+} from "./security";
 
-export interface ApiEnv extends MailEnv {
+export interface ApiEnv extends MailEnv, AdminEnv {
   DB: D1Database;
   FIREBASE_PROJECT_ID?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  ADMIN_PASSWORD?: string;
+  STRIPE_SECRET_KEY?: string;
 }
 
 const DEFAULT_FIREBASE_PROJECT_ID = "advance-crossbar-zvdpx";
@@ -29,6 +45,7 @@ let cachedJwks: { keys: JwkWithKid[]; fetchedAt: number } | null = null;
 
 interface ProductRow {
   id: string;
+  slug?: string;
   sku: string;
   brand?: string;
   name: string;
@@ -103,8 +120,18 @@ interface SavedCheckoutRow {
 
 interface OrderRow {
   order_number: string;
+  idempotency_key?: string | null;
   status: string;
   status_label: string;
+  payment_status?: string;
+  payment_due_at?: string | null;
+  tracking_number?: string | null;
+  carrier?: string | null;
+  shipped_at?: string | null;
+  delivered_at?: string | null;
+  cancelled_at?: string | null;
+  cancel_reason?: string | null;
+  refunded_amount?: number;
   customer_name: string;
   customer_kana: string;
   customer_email: string;
@@ -129,6 +156,7 @@ interface OrderRow {
   total: number;
   items_json: string;
   created_at: string;
+  updated_at?: string | null;
   user_id?: string | null;
   points_earned?: number;
 }
@@ -141,6 +169,7 @@ interface CartItemInput {
 }
 
 interface CreateOrderInput {
+  idempotencyKey?: string;
   items: CartItemInput[];
   customer: {
     name: string;
@@ -167,6 +196,7 @@ interface CreateOrderInput {
     installments?: string;
     paypayPhone?: string;
     konbiniStore?: string;
+    stripePaymentMethodId?: string;
   };
   accountEmail?: string;
 }
@@ -213,15 +243,7 @@ export function baseHeaders(extra?: Record<string, string>): Headers {
 }
 
 export function withSecurityHeaders(response: Response): Response {
-  const headers = new Headers(response.headers);
-  headers.set("X-Robots-Tag", "noindex, nofollow");
-  headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  return applySecurityHeaders(response);
 }
 
 function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -230,7 +252,7 @@ function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string,
     "Cache-Control": "no-store",
     ...extraHeaders,
   });
-  return new Response(JSON.stringify(data), { status, headers: h });
+  return applySecurityHeaders(new Response(JSON.stringify(data), { status, headers: h }));
 }
 
 function randomDigits(length: number): string {
@@ -457,26 +479,113 @@ async function getSavedCheckoutForUser(env: ApiEnv, userId: string) {
   return formatSavedCheckout(row || null);
 }
 
+async function reconcileUserPoints(env: ApiEnv, user: UserRow): Promise<number> {
+  try {
+    const emailLower = user.email.toLowerCase();
+    // 1. Link any past guest orders matching the user's email
+    await env.DB.prepare(
+      "UPDATE orders SET user_id = ? WHERE user_id IS NULL AND LOWER(customer_email) = ?"
+    )
+      .bind(user.id, emailLower)
+      .run();
+
+    // 2. Find any active (non-cancelled/non-refunded) orders belonging to this user that lack a point_transactions credit
+    const uncredited = await env.DB.prepare(`
+      SELECT o.order_number, o.subtotal, o.discount, o.points_earned, o.created_at
+      FROM orders o
+      WHERE (o.user_id = ? OR LOWER(o.customer_email) = ?)
+        AND o.status NOT IN ('cancelled', 'refunded')
+        AND NOT EXISTS (
+          SELECT 1 FROM point_transactions pt
+          WHERE pt.user_id = ? AND pt.order_number = o.order_number AND pt.points_delta > 0
+        )
+    `)
+      .bind(user.id, emailLower, user.id)
+      .all<{
+        order_number: string;
+        subtotal: number;
+        discount: number;
+        points_earned: number | null;
+        created_at: string;
+      }>();
+
+    for (const row of uncredited.results || []) {
+      const pts = Number(row.points_earned ?? calculatePoints(row.subtotal - row.discount));
+      if (pts > 0) {
+        await env.DB.prepare(
+          "INSERT INTO point_transactions (user_id, order_number, points_delta, reason, created_at) VALUES (?, ?, ?, ?, ?)"
+        )
+          .bind(
+            user.id,
+            row.order_number,
+            pts,
+            "ご注文購入ポイント付与（50円につき1pt）",
+            row.created_at
+          )
+          .run();
+      }
+    }
+
+    // 3. Recompute exact authoritative point balance from ledger
+    const sumRow = await env.DB.prepare(
+      "SELECT COALESCE(SUM(points_delta), 0) AS bal FROM point_transactions WHERE user_id = ?"
+    )
+      .bind(user.id)
+      .first<{ bal: number }>();
+    const authoritativePoints = Math.max(0, Number(sumRow?.bal ?? 0));
+
+    // Also synchronize first_coupon_used flag if user has any non-cancelled order
+    const orderCntRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM orders WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) = ?)"
+    )
+      .bind(user.id, emailLower)
+      .first<{ cnt: number }>();
+    const shouldMarkFirstUsed = (orderCntRow?.cnt ?? 0) > 0 ? 1 : user.first_coupon_used;
+
+    if (authoritativePoints !== user.points || shouldMarkFirstUsed !== user.first_coupon_used) {
+      await env.DB.prepare("UPDATE users SET points = ?, first_coupon_used = ? WHERE id = ?")
+        .bind(authoritativePoints, shouldMarkFirstUsed, user.id)
+        .run();
+      user.points = authoritativePoints;
+      user.first_coupon_used = shouldMarkFirstUsed;
+    }
+    return authoritativePoints;
+  } catch (err) {
+    console.error("reconcileUserPoints error:", err);
+    return user.points;
+  }
+}
+
 async function isFirstOrderCouponEligible(
   env: ApiEnv,
   user: UserRow | null,
   email?: string
 ): Promise<boolean> {
+  const normalizedInputEmail = (email || "").trim().toLowerCase();
   if (user) {
     if (user.first_coupon_used === 1) return false;
-    const prior = await env.DB.prepare(
-      "SELECT COUNT(*) as cnt FROM orders WHERE user_id = ? OR LOWER(customer_email) = ?"
+    const saved = await env.DB.prepare(
+      "SELECT customer_email FROM user_saved_checkout WHERE user_id = ?"
     )
-      .bind(user.id, user.email.toLowerCase())
+      .bind(user.id)
+      .first<{ customer_email: string }>();
+    const savedEmail = (saved?.customer_email || "").trim().toLowerCase();
+    const emailsToCheck = Array.from(
+      new Set([user.email.toLowerCase(), savedEmail, normalizedInputEmail].filter(Boolean))
+    );
+    const ph = emailsToCheck.map(() => "?").join(",");
+    const prior = await env.DB.prepare(
+      `SELECT COUNT(*) as cnt FROM orders WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) IN (${ph}))`
+    )
+      .bind(user.id, ...emailsToCheck)
       .first<{ cnt: number }>();
     return (prior?.cnt ?? 0) === 0;
   }
-  const normalizedEmail = (email || "").trim().toLowerCase();
-  if (normalizedEmail) {
+  if (normalizedInputEmail) {
     const prior = await env.DB.prepare(
-      "SELECT COUNT(*) as cnt FROM orders WHERE LOWER(customer_email) = ?"
+      "SELECT COUNT(*) as cnt FROM orders WHERE status != 'cancelled' AND LOWER(customer_email) = ?"
     )
-      .bind(normalizedEmail)
+      .bind(normalizedInputEmail)
       .first<{ cnt: number }>();
     return (prior?.cnt ?? 0) === 0;
   }
@@ -508,7 +617,7 @@ async function evaluateCoupon(
         code,
         label: "初回ご注文限定 150円OFF",
         discount: 0,
-        message: "初回ご注文限定クーポン（FIRST150）は1回限りのご利用となります。",
+        message: "すでに当ストアでのご注文履歴があるため、初回ご注文限定クーポン（FIRST150）はご利用いただけません。",
       };
     }
     const discount = Math.min(150, subtotal);
@@ -569,6 +678,7 @@ function formatProduct(row: ProductRow) {
   }
   return {
     id: row.id,
+    slug: row.slug || row.id,
     sku: row.sku,
     brand: row.brand || "",
     name: row.name,
@@ -600,6 +710,15 @@ function formatOrder(row: OrderRow) {
     orderNumber: row.order_number,
     status: row.status,
     statusLabel: row.status_label,
+    paymentStatus: row.payment_status || (row.status.startsWith("awaiting_") ? "pending" : "captured"),
+    paymentDueAt: row.payment_due_at || null,
+    trackingNumber: row.tracking_number || null,
+    carrier: row.carrier || "ヤマト運輸 宅急便",
+    shippedAt: row.shipped_at || null,
+    deliveredAt: row.delivered_at || null,
+    cancelledAt: row.cancelled_at || null,
+    cancelReason: row.cancel_reason || null,
+    refundedAmount: Number(row.refunded_amount || 0),
     customer: {
       name: row.customer_name,
       kana: row.customer_kana,
@@ -629,16 +748,154 @@ function formatOrder(row: OrderRow) {
     pointsEarned: Number(row.points_earned ?? calculatePoints(row.subtotal - row.discount)),
     items: JSON.parse(row.items_json),
     createdAt: row.created_at,
+    updatedAt: row.updated_at || row.created_at,
   };
+}
+
+async function enrichOrders(db: D1Database, rows: OrderRow[]) {
+  if (rows.length === 0) return [];
+  const orderNums = rows.map((r) => r.order_number);
+  const ph = orderNums.map(() => "?").join(",");
+
+  const [emailMap, txRes, rmaRes, inqRes] = await Promise.all([
+    getEmailsForOrders(db, orderNums),
+    db
+      .prepare(`SELECT * FROM payment_transactions WHERE order_number IN (${ph}) ORDER BY id ASC`)
+      .bind(...orderNums)
+      .all<{
+        transaction_id: string;
+        order_number: string;
+        txn_type: string;
+        gateway: string;
+        amount: number;
+        currency: string;
+        status: string;
+        masked_account: string | null;
+        auth_code: string | null;
+        note: string | null;
+        created_at: string;
+      }>(),
+    db
+      .prepare(`SELECT * FROM return_requests WHERE order_number IN (${ph}) ORDER BY id DESC`)
+      .bind(...orderNums)
+      .all<{
+        rma_number: string;
+        order_number: string;
+        request_type: string;
+        reason_category: string;
+        reason_detail: string;
+        refund_amount: number;
+        status: string;
+        status_label: string;
+        shipping_cost_bearer: string;
+        operator_note: string | null;
+        created_at: string;
+        updated_at: string;
+      }>(),
+    db
+      .prepare(
+        `SELECT ticket_number, order_number, category, message, status, created_at FROM inquiries WHERE order_number IN (${ph}) ORDER BY created_at DESC`
+      )
+      .bind(...orderNums)
+      .all<{
+        ticket_number: string;
+        order_number: string;
+        category: string;
+        message: string;
+        status: string;
+        created_at: string;
+      }>(),
+  ]);
+
+  const txMap = new Map<string, unknown[]>();
+  for (const t of txRes.results || []) {
+    const list = txMap.get(t.order_number) || [];
+    list.push({
+      transactionId: t.transaction_id,
+      txnType: t.txn_type,
+      gateway: t.gateway,
+      amount: t.amount,
+      currency: t.currency,
+      status: t.status,
+      maskedAccount: t.masked_account,
+      authCode: t.auth_code,
+      note: t.note,
+      createdAt: t.created_at,
+    });
+    txMap.set(t.order_number, list);
+  }
+
+  const rmaMap = new Map<string, unknown[]>();
+  for (const r of rmaRes.results || []) {
+    const list = rmaMap.get(r.order_number) || [];
+    list.push({
+      rmaNumber: r.rma_number,
+      orderNumber: r.order_number,
+      requestType: r.request_type,
+      requestTypeLabel: RMA_TYPE_LABELS[r.request_type] || r.request_type,
+      reasonCategory: r.reason_category,
+      reasonDetail: r.reason_detail,
+      refundAmount: r.refund_amount,
+      status: r.status,
+      statusLabel: r.status_label,
+      shippingCostBearer: r.shipping_cost_bearer,
+      operatorNote: r.operator_note,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    });
+    rmaMap.set(r.order_number, list);
+  }
+
+  const inqMap = new Map<string, unknown[]>();
+  for (const q of inqRes.results || []) {
+    const list = inqMap.get(q.order_number) || [];
+    list.push({
+      ticketNumber: q.ticket_number,
+      category: q.category,
+      message: q.message,
+      status: q.status,
+      createdAt: q.created_at,
+    });
+    inqMap.set(q.order_number, list);
+  }
+
+  return rows.map((row) => ({
+    ...formatOrder(row),
+    emails: emailMap.get(row.order_number) || [],
+    transactions: txMap.get(row.order_number) || [],
+    returnRequests: rmaMap.get(row.order_number) || [],
+    inquiries: inqMap.get(row.order_number) || [],
+  }));
 }
 
 export async function handleApiRequest(request: Request, env: ApiEnv): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+  const ip = getClientIp(request);
   const firebaseProjectId = env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID;
 
   try {
+    // Global CSRF Origin verification for mutating browser requests (exempts public stateless /mcp)
+    const csrf = verifyCsrfOrigin(request);
+    if (!csrf.ok) {
+      await writeAuditLog(env.DB, {
+        actor: ip,
+        actorType: "system",
+        action: "security.csrf_blocked",
+        resourceType: "request",
+        resourceId: path,
+        ipAddress: ip,
+        detail: csrf.reason,
+      });
+      return jsonResponse({ error: csrf.reason || "不正なリクエスト送信元です。" }, 403);
+    }
+
+    // Back-office Commercial Operations Console API (/api/admin/*)
+    if (path.startsWith("/api/admin/")) {
+      return handleAdminRequest(request, env);
+    }
+
     // =========================================================================
     // 0. REAL GOOGLE ACCOUNT SIGN-IN (Firebase Auth ID Token -> D1 Session)
     // =========================================================================
@@ -654,6 +911,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           savedCheckout: null,
         });
       }
+      const syncedPoints = await reconcileUserPoints(env, user);
       const [wl, eligible, savedCheckout] = await Promise.all([
         env.DB.prepare("SELECT product_id FROM wishlist WHERE user_id = ?")
           .bind(user.id)
@@ -669,8 +927,9 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           email: user.email,
           name: user.name,
           picture: user.picture,
-          points: user.points,
-          firstCouponUsed: user.first_coupon_used === 1,
+          points: syncedPoints,
+          firstCouponUsed: user.first_coupon_used === 1 || !eligible,
+          firstCouponEligible: eligible,
         },
         wishlistIds: (wl.results || []).map((r) => r.product_id),
         firstCouponEligible: eligible,
@@ -720,11 +979,10 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .bind(userId, normalizedEmail, displayName, claims.picture || null, nowJst, nowJst)
         .run();
 
-      await env.DB.prepare(
-        "UPDATE orders SET user_id = ? WHERE user_id IS NULL AND LOWER(customer_email) = ?"
-      )
-        .bind(userId, normalizedEmail)
-        .run();
+      const savedUser = await env.DB.prepare("SELECT * FROM users WHERE id = ?")
+        .bind(userId)
+        .first<UserRow>();
+      const syncedPoints = savedUser ? await reconcileUserPoints(env, savedUser) : 0;
 
       const rawSessionToken = randomBase64Url(32);
       const tokenHash = await sha256Hex(rawSessionToken);
@@ -736,8 +994,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .bind(tokenHash, userId, expiresAt, nowJst)
         .run();
 
-      const [savedUser, wl, savedCheckout] = await Promise.all([
-        env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first<UserRow>(),
+      const [wl, savedCheckout] = await Promise.all([
         env.DB.prepare("SELECT product_id FROM wishlist WHERE user_id = ?")
           .bind(userId)
           .all<{ product_id: string }>(),
@@ -754,8 +1011,9 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
                 email: savedUser.email,
                 name: savedUser.name,
                 picture: savedUser.picture,
-                points: savedUser.points,
-                firstCouponUsed: savedUser.first_coupon_used === 1,
+                points: syncedPoints,
+                firstCouponUsed: savedUser.first_coupon_used === 1 || !eligible,
+                firstCouponEligible: eligible,
               }
             : null,
           wishlistIds: (wl.results || []).map((r) => r.product_id),
@@ -911,6 +1169,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         return jsonResponse({ error: "Googleアカウントでのログインが必要です。" }, 401);
       }
 
+      const syncedPoints = await reconcileUserPoints(env, user);
+
       const [ordersRes, wishlistRes, historyRes, pointTxRes, savedCheckout] = await Promise.all([
         env.DB.prepare(
           "SELECT * FROM orders WHERE user_id = ? OR LOWER(customer_email) = ? ORDER BY created_at DESC LIMIT 50"
@@ -941,7 +1201,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           .bind(user.id)
           .all<ProductRow & { viewed_at: string }>(),
         env.DB.prepare(
-          "SELECT id, order_number, points_delta, reason, created_at FROM point_transactions WHERE user_id = ? ORDER BY id DESC LIMIT 30"
+          "SELECT id, order_number, points_delta, reason, created_at FROM point_transactions WHERE user_id = ? ORDER BY id DESC LIMIT 40"
         )
           .bind(user.id)
           .all<{ id: number; order_number: string | null; points_delta: number; reason: string; created_at: string }>(),
@@ -950,10 +1210,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
 
       const firstCouponEligible = await isFirstOrderCouponEligible(env, user);
       const orderRows = ordersRes.results || [];
-      const emailMap = await getEmailsForOrders(
-        env.DB,
-        orderRows.map((o) => o.order_number)
-      );
+      const enrichedOrders = await enrichOrders(env.DB, orderRows);
 
       return jsonResponse({
         user: {
@@ -961,13 +1218,11 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           email: user.email,
           name: user.name,
           picture: user.picture,
-          points: user.points,
+          points: syncedPoints,
+          firstCouponUsed: user.first_coupon_used === 1 || !firstCouponEligible,
           firstCouponEligible,
         },
-        orders: orderRows.map((row) => ({
-          ...formatOrder(row),
-          emails: emailMap.get(row.order_number) || [],
-        })),
+        orders: enrichedOrders,
         wishlist: (wishlistRes.results || []).map((row) => ({
           ...formatProduct(row),
           wishlistedAt: row.wishlisted_at,
@@ -993,8 +1248,13 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         return jsonResponse({ error: "欲しいものリストをGoogleアカウントへ保存するにはログインが必要です。" }, 401);
       }
       const body = (await request.json()) as { productId?: string };
-      const productId = (body.productId || "").trim();
-      if (!productId) return jsonResponse({ error: "商品IDが指定されていません。" }, 400);
+      const rawId = (body.productId || "").trim();
+      if (!rawId) return jsonResponse({ error: "商品IDが指定されていません。" }, 400);
+
+      const resolvedProd = await env.DB.prepare("SELECT id FROM products WHERE id = ? OR slug = ?")
+        .bind(rawId, rawId)
+        .first<{ id: string }>();
+      const productId = resolvedProd?.id || rawId;
 
       const existing = await env.DB.prepare(
         "SELECT 1 as ok FROM wishlist WHERE user_id = ? AND product_id = ?"
@@ -1034,15 +1294,20 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         return jsonResponse({ recorded: false }, 200);
       }
       const body = (await request.json()) as { productId?: string };
-      const productId = (body.productId || "").trim();
-      if (!productId) return jsonResponse({ error: "商品IDが指定されていません。" }, 400);
+      const rawId = (body.productId || "").trim();
+      if (!rawId) return jsonResponse({ error: "商品IDが指定されていません。" }, 400);
+
+      const resolvedProd = await env.DB.prepare("SELECT id FROM products WHERE id = ? OR slug = ?")
+        .bind(rawId, rawId)
+        .first<{ id: string }>();
+      if (!resolvedProd) return jsonResponse({ recorded: false }, 200);
 
       await env.DB.prepare(`
         INSERT INTO browsing_history (user_id, product_id, viewed_at)
         VALUES (?, ?, ?)
         ON CONFLICT(user_id, product_id) DO UPDATE SET viewed_at = excluded.viewed_at
       `)
-        .bind(user.id, productId, getJstDateParts().isoTimestamp)
+        .bind(user.id, resolvedProd.id, getJstDateParts().isoTimestamp)
         .run();
 
       return jsonResponse({ recorded: true });
@@ -1070,6 +1335,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         pointsYenPerPoint: POINTS_YEN_PER_POINT,
         firebaseAuthEnabled: true,
         savedCheckoutEnabled: true,
+        commercialOpsEnabled: true,
         timestamp: getJstDateParts().isoTimestamp,
       });
     }
@@ -1117,9 +1383,9 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       });
     }
 
-    const productMatch = path.match(/^\/api\/products\/([a-z0-9-]+)$/);
+    const productMatch = path.match(/^\/api\/products\/([a-z0-9-]+)$/i);
     if (method === "GET" && productMatch) {
-      const productId = productMatch[1];
+      const idOrSlug = productMatch[1].toLowerCase();
       const productRow = await env.DB.prepare(`
         SELECT
           p.*,
@@ -1127,10 +1393,10 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           COALESCE(AVG(r.rating), 0) AS avg_rating
         FROM products p
         LEFT JOIN reviews r ON r.product_id = p.id
-        WHERE p.id = ?
+        WHERE LOWER(p.id) = ? OR LOWER(p.slug) = ?
         GROUP BY p.id
       `)
-        .bind(productId)
+        .bind(idOrSlug, idOrSlug)
         .first<ProductRow>();
 
       if (!productRow) {
@@ -1143,7 +1409,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         WHERE product_id = ?
         ORDER BY created_at DESC, id DESC
       `)
-        .bind(productId)
+        .bind(productRow.id)
         .all<ReviewRow>();
 
       const reviews = reviewsRes.results || [];
@@ -1171,11 +1437,19 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       });
     }
 
-    const postReviewMatch = path.match(/^\/api\/products\/([a-z0-9-]+)\/reviews$/);
+    const postReviewMatch = path.match(/^\/api\/products\/([a-z0-9-]+)\/reviews$/i);
     if (method === "POST" && postReviewMatch) {
-      const productId = postReviewMatch[1];
-      const exists = await env.DB.prepare("SELECT id, variants_json FROM products WHERE id = ?")
-        .bind(productId)
+      const rl = await checkRateLimit(env.DB, `review:${ip}`, 10, 600);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "短時間に多くのレビュー投稿が検出されました。しばらく時間をおいてお試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
+      const idOrSlug = postReviewMatch[1].toLowerCase();
+      const exists = await env.DB.prepare("SELECT id, variants_json FROM products WHERE LOWER(id) = ? OR LOWER(slug) = ?")
+        .bind(idOrSlug, idOrSlug)
         .first<{ id: string; variants_json: string }>();
       if (!exists) return jsonResponse({ error: "対象の商品が見つかりません。" }, 404);
 
@@ -1205,7 +1479,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         INSERT INTO reviews (product_id, author_name, author_meta, variant_purchased, rating, title, body, verified_purchase, helpful_count, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
       `)
-        .bind(productId, authorName, authorMeta, variantPurchased, rating, title, reviewBody, today)
+        .bind(exists.id, authorName, authorMeta, variantPurchased, rating, title, reviewBody, today)
         .run();
 
       const insertedId = insertRes.meta?.last_row_id ?? 0;
@@ -1213,7 +1487,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         {
           review: {
             id: insertedId,
-            productId,
+            productId: exists.id,
             authorName,
             authorMeta,
             variantPurchased,
@@ -1243,8 +1517,15 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     }
 
     // =========================================================================
-    // 3. COUPONS
+    // 3. COUPONS & LIVE FIRST-ORDER ELIGIBILITY
     // =========================================================================
+    if (method === "GET" && path === "/api/coupons/eligibility") {
+      const user = await getSessionUser(request, env);
+      const email = (url.searchParams.get("email") || "").trim().toLowerCase();
+      const firstCouponEligible = await isFirstOrderCouponEligible(env, user, email);
+      return jsonResponse({ firstCouponEligible });
+    }
+
     if (method === "POST" && path === "/api/coupons/validate") {
       const user = await getSessionUser(request, env);
       const body = (await request.json()) as { code?: string; subtotal?: number; email?: string };
@@ -1254,9 +1535,18 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     }
 
     // =========================================================================
-    // 4. ORDERS + LIVE SALES INCREMENT + GOOGLE USER AUTO-SAVE CHECKOUT INFO
+    // 4. COMMERCIAL ORDERS: IDEMPOTENCY, ATOMIC WMS STOCK, PAYMENT LEDGER & EMAILS
     // =========================================================================
     if (method === "POST" && path === "/api/orders") {
+      const rl = await checkRateLimit(env.DB, `order:${ip}`, 12, 300);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "ご注文の連続送信が制限されました。数分後に再度お試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
+
       let user = await getSessionUser(request, env);
       const payload = (await request.json()) as CreateOrderInput;
       if (!user && payload.accountEmail?.trim()) {
@@ -1264,6 +1554,24 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           (await env.DB.prepare("SELECT * FROM users WHERE LOWER(email) = ?")
             .bind(payload.accountEmail.trim().toLowerCase())
             .first<UserRow>()) || null;
+      }
+
+      // Idempotency protection against duplicate submit / network retries
+      const idempotencyKey = (
+        payload.idempotencyKey ||
+        request.headers.get("Idempotency-Key") ||
+        ""
+      )
+        .trim()
+        .slice(0, 120);
+      if (idempotencyKey) {
+        const existingOrder = await env.DB.prepare("SELECT * FROM orders WHERE idempotency_key = ?")
+          .bind(idempotencyKey)
+          .first<OrderRow>();
+        if (existingOrder) {
+          const [enriched] = await enrichOrders(env.DB, [existingOrder]);
+          return jsonResponse({ order: enriched, idempotentReplay: true }, 200);
+        }
       }
 
       if (!Array.isArray(payload.items) || payload.items.length === 0) {
@@ -1292,6 +1600,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         quantity: number;
         lineTotal: number;
         imageUrl: string;
+        stockBefore: number;
       }> = [];
 
       let subtotal = 0;
@@ -1304,12 +1613,23 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           );
         }
         const pRow = await env.DB.prepare(
-          "SELECT id, sku, name, price, stock, image_url FROM products WHERE id = ?"
+          "SELECT id, sku, name, price, stock, image_url FROM products WHERE id = ? OR slug = ?"
         )
-          .bind(item.productId)
+          .bind(item.productId, item.productId)
           .first<{ id: string; sku: string; name: string; price: number; stock: number; image_url: string }>();
         if (!pRow) {
           return jsonResponse({ error: "存在しない商品が含まれています。" }, 400);
+        }
+        if (pRow.stock < qty) {
+          return jsonResponse(
+            {
+              error:
+                pRow.stock === 0
+                  ? `「${pRow.name}」は現在在庫切れ（SOLD OUT）です。`
+                  : `「${pRow.name}」の在庫が不足しています（現在庫：${pRow.stock}点）。数量を見直してください。`,
+            },
+            409
+          );
         }
         const lineTotal = pRow.price * qty;
         subtotal += lineTotal;
@@ -1323,6 +1643,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           quantity: qty,
           lineTotal,
           imageUrl: pRow.image_url,
+          stockBefore: pRow.stock,
         });
       }
 
@@ -1344,9 +1665,15 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const methodType = payload.payment?.method;
       let paymentFee = 0;
       let status = "paid";
-      let statusLabel = "決済完了・発送準備中";
+      let statusLabel = "注文受付済（決済承認済・出荷手配待ち）";
+      let paymentStatus = "captured";
+      let paymentDueAt: string | null = null;
       let paymentMethodLabel = "";
       let paymentDetail: Record<string, unknown> = {};
+      let txnType: "capture" | "pending" = "capture";
+      let txnGateway: string = methodType || "unknown";
+      let txnMaskedAccount = "";
+      let txnAuthCode: string | null = null;
 
       let normalizedCardDigits = "";
       let normalizedCardName = "";
@@ -1392,26 +1719,79 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
 
         const brand = detectCardBrand(rawDigits);
         const last4 = rawDigits.slice(-4);
+        let authCode = `AUTH-${randomAlnum(6)}`;
+        let gatewayProvider = "monofield_card_gateway";
+
+        // Optional live Stripe PaymentIntent when STRIPE_SECRET_KEY & stripePaymentMethodId are supplied
+        if (env.STRIPE_SECRET_KEY && payload.payment.stripePaymentMethodId) {
+          const tentativeTotal = Math.max(0, subtotal - discount + shippingFee + giftFee);
+          const form = new URLSearchParams({
+            amount: String(tentativeTotal),
+            currency: "jpy",
+            confirm: "true",
+            payment_method: payload.payment.stripePaymentMethodId,
+            "automatic_payment_methods[enabled]": "true",
+            "automatic_payment_methods[allow_redirects]": "never",
+            description: `Mono FIELD Order ${orderNumber}`,
+          });
+          const stripeRes = await fetch("https://api.stripe.com/v1/payment_intents", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
+              "Content-Type": "application/x-www-form-urlencoded",
+              "Idempotency-Key": idempotencyKey || orderNumber,
+            },
+            body: form.toString(),
+          });
+          const stripeData = (await stripeRes.json()) as {
+            id?: string;
+            status?: string;
+            error?: { message?: string };
+          };
+          if (!stripeRes.ok || stripeData.status !== "succeeded") {
+            return jsonResponse(
+              { error: stripeData.error?.message || "クレジットカード決済の承認に失敗しました。" },
+              402
+            );
+          }
+          authCode = stripeData.id || authCode;
+          gatewayProvider = "stripe_live";
+        }
+
         paymentMethodLabel = `クレジットカード（${brand}）`;
         status = "paid";
-        statusLabel = "決済完了・発送準備中";
+        statusLabel = "注文受付済（決済承認済・出荷手配待ち）";
+        paymentStatus = "captured";
+        txnType = "capture";
+        txnGateway = gatewayProvider;
+        txnMaskedAccount = `${brand} •••• ${last4}`;
+        txnAuthCode = authCode;
         paymentDetail = {
           brand,
           maskedNumber: `•••• •••• •••• ${last4}`,
           last4,
           expiry: normalizedCardExp,
           installments: normalizedCardInstallments,
-          authCode: `AUTH-${randomAlnum(6)}`,
+          authCode,
+          gateway: gatewayProvider,
           paidAt: todayJst.isoTimestamp,
         };
       } else if (methodType === "paypay") {
         normalizedPaypayPhone = (payload.payment.paypayPhone || "").trim();
+        const ppTxn = `PP-${todayJst.compact}-${randomDigits(6)}`;
         paymentMethodLabel = "PayPay（オンライン決済）";
         status = "paid";
-        statusLabel = "PayPay決済完了・発送準備中";
+        statusLabel = "注文受付済（PayPay決済完了・出荷手配待ち）";
+        paymentStatus = "captured";
+        txnType = "capture";
+        txnGateway = "paypay";
+        txnMaskedAccount = normalizedPaypayPhone
+          ? `PayPay 末尾${normalizedPaypayPhone.replace(/\D/g, "").slice(-4)}`
+          : "PayPayオンライン決済";
+        txnAuthCode = ppTxn;
         paymentDetail = {
           provider: "PayPay",
-          transactionId: `PP-${todayJst.compact}-${randomDigits(6)}`,
+          transactionId: ppTxn,
           accountHint: normalizedPaypayPhone
             ? `登録番号末尾 ${normalizedPaypayPhone.replace(/\D/g, "").slice(-4) || "連携済"}`
             : "PayPay残高 / クレジット決済",
@@ -1420,7 +1800,12 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       } else if (methodType === "bank_transfer") {
         paymentMethodLabel = "銀行振込（前払い）";
         status = "awaiting_bank_transfer";
-        statusLabel = "ご入金待ち（銀行振込）";
+        statusLabel = "注文受付済（銀行振込 ご入金待ち）";
+        paymentStatus = "pending";
+        paymentDueAt = dueJst.isoDate;
+        txnType = "pending";
+        txnGateway = "bank_transfer";
+        txnMaskedAccount = `${BANK_TRANSFER_INFO.bankName} ${BANK_TRANSFER_INFO.branchName}`;
         paymentDetail = {
           ...BANK_TRANSFER_INFO,
           transferReference: `${orderSuffix} ${c.kana.trim() || c.name.trim()}`,
@@ -1435,10 +1820,17 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         paymentFee = KONBINI_FEE;
         paymentMethodLabel = `コンビニ支払い（${store}）`;
         status = "awaiting_konbini";
-        statusLabel = `お支払い待ち（${store}）`;
+        statusLabel = `注文受付済（${store} お支払い待ち）`;
+        paymentStatus = "pending";
+        paymentDueAt = dueJst.isoDate;
+        txnType = "pending";
+        txnGateway = "konbini";
+        txnMaskedAccount = store;
+        const payCode = `${randomDigits(4)}-${randomDigits(4)}-${randomDigits(4)}`;
+        txnAuthCode = payCode;
         paymentDetail = {
           storeName: store,
-          paymentCode: `${randomDigits(4)}-${randomDigits(4)}-${randomDigits(4)}`,
+          paymentCode: payCode,
           confirmationNumber: randomDigits(6),
           dueDate: dueJst.isoDate,
           fee: KONBINI_FEE,
@@ -1451,29 +1843,86 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const taxIncluded = Math.floor((total * 10) / 110);
       const pointsEarned = calculatePoints(subtotal - discount);
 
+      // ATOMIC CONDITIONAL STOCK DEDUCTION (rollback on concurrent stockout -> HTTP 409)
+      const deducted: Array<{ productId: string; sku: string; name: string; quantity: number; beforeStock: number }> = [];
+      for (const item of resolvedItems) {
+        const upd = await env.DB.prepare(
+          "UPDATE products SET stock = stock - ?, sales_count = sales_count + ? WHERE id = ? AND stock >= ?"
+        )
+          .bind(item.quantity, item.quantity, item.productId, item.quantity)
+          .run();
+        if (!upd.meta || Number(upd.meta.changes || 0) === 0) {
+          // Roll back already-deducted items in this order
+          for (const prevItem of deducted) {
+            await env.DB.prepare(
+              "UPDATE products SET stock = stock + ?, sales_count = MAX(0, sales_count - ?) WHERE id = ?"
+            )
+              .bind(prevItem.quantity, prevItem.quantity, prevItem.productId)
+              .run();
+          }
+          return jsonResponse(
+            { error: `「${item.name}」の在庫確保に失敗しました（他のお客様のご注文と重なった可能性があります）。在庫数をご確認のうえ再度お試しください。` },
+            409
+          );
+        }
+        deducted.push({
+          productId: item.productId,
+          sku: item.sku,
+          name: item.name,
+          quantity: item.quantity,
+          beforeStock: item.stockBefore,
+        });
+      }
+
+      // Log every atomic stock deduction in WMS inventory_movements
+      for (const d of deducted) {
+        await env.DB.prepare(`
+          INSERT INTO inventory_movements (product_id, sku, product_name, movement_type, delta, before_stock, after_stock, reference_id, actor, note, created_at)
+          VALUES (?, ?, ?, 'sale', ?, ?, ?, ?, ?, ?, ?)
+        `)
+          .bind(
+            d.productId,
+            d.sku,
+            d.name,
+            -d.quantity,
+            d.beforeStock,
+            Math.max(0, d.beforeStock - d.quantity),
+            orderNumber,
+            c.email.trim().toLowerCase(),
+            "オンラインストア受注引当",
+            todayJst.isoTimestamp
+          )
+          .run();
+      }
+
+      const itemsToStore = resolvedItems.map(({ stockBefore: _sb, ...rest }) => rest);
+
       await env.DB.prepare(`
         INSERT INTO orders (
-          order_number, status, status_label,
+          order_number, idempotency_key, status, status_label, payment_status, payment_due_at,
           customer_name, customer_kana, customer_email, customer_phone,
           postal_code, prefecture, address_line1, address_line2,
           delivery_date, delivery_time, gift_wrapping,
           payment_method, payment_method_label, payment_detail_json,
           coupon_code, subtotal, discount, shipping_fee, gift_fee, payment_fee, tax_included, total,
-          items_json, created_at, user_id, points_earned
+          items_json, created_at, updated_at, user_id, points_earned
         ) VALUES (
-          ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?
+          ?, ?, ?, ?, ?
         )
       `)
         .bind(
           orderNumber,
+          idempotencyKey || null,
           status,
           statusLabel,
+          paymentStatus,
+          paymentDueAt,
           c.name.trim(),
           (c.kana || "").trim(),
           c.email.trim().toLowerCase(),
@@ -1496,18 +1945,38 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           paymentFee,
           taxIncluded,
           total,
-          JSON.stringify(resolvedItems),
+          JSON.stringify(itemsToStore),
+          todayJst.isoTimestamp,
           todayJst.isoTimestamp,
           user?.id || null,
           pointsEarned
         )
         .run();
 
-      // Update logged-in Google user's points, first coupon, AND auto-save shipping & payment info!
+      // Record payment transaction ledger entry
+      const txnId = `TXN-${todayJst.compact}-${randomDigits(6)}`;
+      await env.DB.prepare(`
+        INSERT INTO payment_transactions (transaction_id, order_number, txn_type, gateway, amount, currency, status, masked_account, auth_code, note, created_at)
+        VALUES (?, ?, ?, ?, ?, 'JPY', ?, ?, ?, ?, ?)
+      `)
+        .bind(
+          txnId,
+          orderNumber,
+          txnType,
+          txnGateway,
+          total,
+          txnType === "capture" ? "succeeded" : "pending",
+          txnMaskedAccount,
+          txnAuthCode,
+          txnType === "capture" ? "ご注文時決済確定" : "前払い入金待ち（7日以内期限）",
+          todayJst.isoTimestamp
+        )
+        .run();
+
+      // Update logged-in Google user's points, ALWAYS mark first_coupon_used = 1 on ANY order, AND auto-save shipping & payment info!
       if (user) {
-        const markFirstUsed = couponCheck.code === "FIRST150" ? 1 : user.first_coupon_used;
-        await env.DB.prepare("UPDATE users SET points = points + ?, first_coupon_used = ? WHERE id = ?")
-          .bind(pointsEarned, markFirstUsed, user.id)
+        await env.DB.prepare("UPDATE users SET points = points + ?, first_coupon_used = 1 WHERE id = ?")
+          .bind(pointsEarned, user.id)
           .run();
 
         if (pointsEarned > 0) {
@@ -1524,7 +1993,6 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
             .run();
         }
 
-        // Preserve existing saved card/PayPay/konbini details if user checked out with a different payment method
         const prevSaved = await env.DB.prepare("SELECT * FROM user_saved_checkout WHERE user_id = ?")
           .bind(user.id)
           .first<SavedCheckoutRow>();
@@ -1580,14 +2048,15 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           .run();
       }
 
-      // Decrement stock AND increment real-time sales_count for live rankings
-      for (const item of resolvedItems) {
-        await env.DB.prepare(
-          "UPDATE products SET stock = CASE WHEN stock - ? > 1 THEN stock - ? ELSE 1 END, sales_count = sales_count + ? WHERE id = ?"
-        )
-          .bind(item.quantity, item.quantity, item.quantity, item.productId)
-          .run();
-      }
+      await writeAuditLog(env.DB, {
+        actor: c.email.trim().toLowerCase(),
+        actorType: "customer",
+        action: "order.created",
+        resourceType: "order",
+        resourceId: orderNumber,
+        ipAddress: ip,
+        detail: { total, paymentMethod: methodType, itemCount: resolvedItems.length, txnId },
+      });
 
       const saved = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
         .bind(orderNumber)
@@ -1597,7 +2066,6 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       let dispatchedEmails: StoredOrderEmail[] = [];
       if (formattedOrder) {
         // Dispatch TWO official Mono FIELD emails strictly to the checkout-registered customer email
-        // (NOT the Google login email): (1) Detailed Invoice & Guidelines (2) Returns, Refunds & 1-Yr Warranty
         dispatchedEmails = await dispatchOrderOfficialEmails(
           env,
           {
@@ -1624,14 +2092,15 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         );
       }
 
+      const enriched = saved ? (await enrichOrders(env.DB, [saved]))[0] : null;
       return jsonResponse(
-        { order: formattedOrder ? { ...formattedOrder, emails: dispatchedEmails } : null },
+        { order: enriched || (formattedOrder ? { ...formattedOrder, emails: dispatchedEmails } : null) },
         201
       );
     }
 
     // =========================================================================
-    // 5. ORDER LOOKUP & DISPATCHED OFFICIAL EMAILS
+    // 5. ORDER LOOKUP, CUSTOMER SELF-CANCEL & RMA RETURN/WARRANTY PORTAL
     // =========================================================================
     if (method === "GET" && path === "/api/orders/lookup") {
       const orderNumber = (url.searchParams.get("orderNumber") || "").trim().toUpperCase();
@@ -1649,10 +2118,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         if (email && row.customer_email.toLowerCase() !== email) {
           return jsonResponse({ error: "ご注文番号とメールアドレスが一致しませんでした。" }, 404);
         }
-        const emailMap = await getEmailsForOrders(env.DB, [row.order_number]);
-        return jsonResponse({
-          orders: [{ ...formatOrder(row), emails: emailMap.get(row.order_number) || [] }],
-        });
+        const enriched = await enrichOrders(env.DB, [row]);
+        return jsonResponse({ orders: enriched });
       }
 
       const rows = await env.DB.prepare(
@@ -1663,13 +2130,170 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (!rows.results || rows.results.length === 0) {
         return jsonResponse({ error: "このメールアドレスに紐づくご注文履歴が見つかりませんでした。" }, 404);
       }
-      const emailMap = await getEmailsForOrders(
-        env.DB,
-        rows.results.map((r) => r.order_number)
+      const enriched = await enrichOrders(env.DB, rows.results);
+      return jsonResponse({ orders: enriched });
+    }
+
+    const orderCancelMatch = path.match(/^\/api\/orders\/([A-Z0-9-]+)\/cancel$/i);
+    if (method === "POST" && orderCancelMatch) {
+      const orderNumber = orderCancelMatch[1].toUpperCase();
+      const order = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
+        .bind(orderNumber)
+        .first<OrderRow>();
+      if (!order) return jsonResponse({ error: "該当するご注文が見つかりません。" }, 404);
+
+      const user = await getSessionUser(request, env);
+      const body = (await request.json().catch(() => ({}))) as { email?: string; reason?: string };
+      const reqEmail = (body.email || "").trim().toLowerCase();
+      const isOwner =
+        (user && (order.user_id === user.id || order.customer_email.toLowerCase() === user.email.toLowerCase())) ||
+        (reqEmail && order.customer_email.toLowerCase() === reqEmail);
+
+      if (!isOwner) {
+        return jsonResponse({ error: "ご本人確認のため、ご注文時のメールアドレスを入力またはログインしてください。" }, 403);
+      }
+
+      const cancellableStatuses = ["awaiting_payment", "awaiting_bank_transfer", "awaiting_konbini", "paid"];
+      if (!cancellableStatuses.includes(order.status)) {
+        return jsonResponse(
+          {
+            error:
+              order.status === "cancelled"
+                ? "このご注文はすでにキャンセル済みです。"
+                : "すでに検品・梱包または出荷工程へ進んでいるためオンラインキャンセルはできません。商品到着後の返品・交換申請（RMA）をご利用ください。",
+          },
+          400
+        );
+      }
+
+      const reason = (body.reason || "お客様ご自身による発送前キャンセル").trim().slice(0, 200);
+      await executeOrderCancellation(
+        env,
+        order,
+        reason,
+        user?.email || order.customer_email,
+        "customer",
+        ip
       );
-      return jsonResponse({
-        orders: rows.results.map((r) => ({ ...formatOrder(r), emails: emailMap.get(r.order_number) || [] })),
+
+      const updated = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
+        .bind(orderNumber)
+        .first<OrderRow>();
+      const [enriched] = updated ? await enrichOrders(env.DB, [updated]) : [];
+      return jsonResponse({ ok: true, order: enriched, message: "ご注文をキャンセルし、在庫戻入・返金手続きおよび公式メール送信を完了しました。" });
+    }
+
+    const orderReturnMatch = path.match(/^\/api\/orders\/([A-Z0-9-]+)\/returns$/i);
+    if (method === "POST" && orderReturnMatch) {
+      const orderNumber = orderReturnMatch[1].toUpperCase();
+      const order = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
+        .bind(orderNumber)
+        .first<OrderRow>();
+      if (!order) return jsonResponse({ error: "該当するご注文が見つかりません。" }, 404);
+
+      const user = await getSessionUser(request, env);
+      const body = (await request.json()) as {
+        email?: string;
+        requestType?: "defect_exchange" | "defect_refund" | "customer_return" | "warranty_1yr";
+        reasonCategory?: string;
+        reasonDetail?: string;
+      };
+      const reqEmail = (body.email || "").trim().toLowerCase();
+      const isOwner =
+        (user && (order.user_id === user.id || order.customer_email.toLowerCase() === user.email.toLowerCase())) ||
+        (reqEmail && order.customer_email.toLowerCase() === reqEmail);
+
+      if (!isOwner) {
+        return jsonResponse({ error: "ご本人確認のため、ご注文時のメールアドレスを入力またはログインしてください。" }, 403);
+      }
+      if (order.status === "cancelled" || order.status.startsWith("awaiting_")) {
+        return jsonResponse({ error: "キャンセル済み、またはご入金前のご注文は返品・保証申請の対象外です。" }, 400);
+      }
+
+      const requestType = body.requestType || "defect_exchange";
+      if (!RMA_TYPE_LABELS[requestType]) {
+        return jsonResponse({ error: "申請区分を正しく選択してください。" }, 400);
+      }
+      const reasonDetail = (body.reasonDetail || "").trim().slice(0, 1500);
+      if (reasonDetail.length < 5) {
+        return jsonResponse({ error: "状況・理由の詳細を5文字以上でご入力ください。" }, 400);
+      }
+
+      const todayJst = getJstDateParts(0);
+      const rmaNumber = `RMA-${todayJst.compact}-${randomDigits(4)}`;
+      const shippingCostBearer = requestType === "customer_return" ? "customer" : "company";
+      const refundAmount =
+        requestType === "defect_refund" || requestType === "customer_return" ? order.total : 0;
+
+      await env.DB.prepare(`
+        INSERT INTO return_requests (
+          rma_number, order_number, customer_email, customer_name, request_type,
+          reason_category, reason_detail, requested_items_json, refund_amount,
+          status, status_label, shipping_cost_bearer, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', '申請受付済（確認中）', ?, ?, ?)
+      `)
+        .bind(
+          rmaNumber,
+          orderNumber,
+          order.customer_email,
+          order.customer_name,
+          requestType,
+          (body.reasonCategory || RMA_TYPE_LABELS[requestType]).slice(0, 80),
+          reasonDetail,
+          order.items_json,
+          refundAmount,
+          shippingCostBearer,
+          todayJst.isoTimestamp,
+          todayJst.isoTimestamp
+        )
+        .run();
+
+      await env.DB.prepare(`
+        UPDATE orders SET status = 'return_requested', status_label = '返品・交換・保証申請中（RMA受付済）', updated_at = ?
+        WHERE order_number = ?
+      `)
+        .bind(todayJst.isoTimestamp, orderNumber)
+        .run();
+
+      await dispatchRmaStatusEmail(
+        env,
+        {
+          rmaNumber,
+          orderNumber,
+          customerName: order.customer_name,
+          customerEmail: order.customer_email,
+          requestTypeLabel: RMA_TYPE_LABELS[requestType],
+          statusLabel: "申請受付済（確認中）",
+          shippingCostBearer,
+          refundAmount,
+        },
+        todayJst.isoTimestamp
+      );
+
+      await writeAuditLog(env.DB, {
+        actor: user?.email || order.customer_email,
+        actorType: "customer",
+        action: "rma.requested",
+        resourceType: "return_request",
+        resourceId: rmaNumber,
+        ipAddress: ip,
+        detail: { orderNumber, requestType, shippingCostBearer },
       });
+
+      const updated = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
+        .bind(orderNumber)
+        .first<OrderRow>();
+      const [enriched] = updated ? await enrichOrders(env.DB, [updated]) : [];
+
+      return jsonResponse(
+        {
+          ok: true,
+          rmaNumber,
+          order: enriched,
+          message: `返品・交換・保証申請（受付番号：${rmaNumber}）を受け付け、ご登録メールアドレス宛に返送・手続き案内メールを送信しました。`,
+        },
+        201
+      );
     }
 
     const orderEmailsMatch = path.match(/^\/api\/orders\/([A-Z0-9-]+)\/emails$/i);
@@ -1683,6 +2307,14 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     // 6. INQUIRIES
     // =========================================================================
     if (method === "POST" && path === "/api/inquiries") {
+      const rl = await checkRateLimit(env.DB, `inquiry:${ip}`, 10, 600);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "短時間に多数のお問い合わせ送信が検出されました。時間をおいてお試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
       const body = (await request.json()) as {
         category?: string;
         orderNumber?: string;
@@ -1805,6 +2437,14 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     }
 
     if (method === "POST" && path === "/api/compliance/safety/report") {
+      const rl = await checkRateLimit(env.DB, `safety_report:${ip}`, 10, 600);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "短時間に多数の報告が検出されました。時間をおいてお試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
       const b = (await request.json()) as {
         productName?: string;
         orderNumber?: string;
@@ -1907,6 +2547,14 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     }
 
     if (method === "POST" && path === "/api/compliance/board") {
+      const rl = await checkRateLimit(env.DB, `board_post:${ip}`, 10, 600);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "短時間に多数の掲示板投稿が検出されました。時間をおいてお試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
       const b = (await request.json()) as {
         category?: string;
         title?: string;

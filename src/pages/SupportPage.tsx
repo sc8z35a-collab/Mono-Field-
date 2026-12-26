@@ -92,6 +92,23 @@ export function SupportPage({ user, savedCheckout, onNavigate }: SupportPageProp
   const [faqCategoryFilter, setFaqCategoryFilter] = useState("すべて");
 
   useEffect(() => {
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      const qOrder = qs.get("order");
+      const qEmail = qs.get("email");
+      if (qOrder) {
+        setOrderNumber(qOrder);
+        window.setTimeout(() => {
+          document.getElementById("support-form")?.scrollIntoView({ behavior: "smooth" });
+        }, 120);
+      }
+      if (qEmail) setEmail(qEmail);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
     if (savedCheckout) {
       if (!name && savedCheckout.customerName) setName(savedCheckout.customerName);
       if (!email && savedCheckout.customerEmail) setEmail(savedCheckout.customerEmail);

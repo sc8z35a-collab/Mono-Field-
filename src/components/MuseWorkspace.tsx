@@ -1,12 +1,15 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { COMPANY } from "../data/companyAndLegal";
 import {
+  cancelOrderApi,
   createBoardPost,
   createOrder,
   fetchBoardPosts,
+  fetchProductDetail,
   fetchSafetyNotices,
   lookupOrders,
   saveCheckoutProfileApi,
+  submitInquiry,
   validateCoupon,
 } from "../lib/api";
 import {
@@ -15,6 +18,8 @@ import {
   KONBINI_STORES,
   formatJapaneseDate,
   formatYen,
+  getJstShippingForecast,
+  getProductPath,
 } from "../lib/format";
 import type {
   AuthUser,
@@ -25,11 +30,13 @@ import type {
   PaymentMethod,
   Product,
   ProductVariant,
+  Review,
   SafetyNotice,
   SavedCheckoutProfile,
 } from "../types";
 
 interface MuseWorkspaceProps {
+  currentPath: string;
   products: Product[];
   cart: CartItem[];
   user: AuthUser | null;
@@ -46,11 +53,36 @@ interface MuseWorkspaceProps {
   onNavigate: (path: string) => void;
 }
 
-type MuseTab = "catalog" | "checkout" | "ranking" | "orders" | "compliance" | "mcp";
+type MuseTab =
+  | "catalog"
+  | "detail"
+  | "checkout"
+  | "ranking"
+  | "orders"
+  | "compliance"
+  | "company"
+  | "support"
+  | "legal"
+  | "mcp";
 
 const PAGE_SIZE = 10;
 
+function pathToMuseTab(path: string): { tab: MuseTab; productSlug?: string } {
+  if (path.startsWith("/products/")) {
+    return { tab: "detail", productSlug: decodeURIComponent(path.replace("/products/", "")) };
+  }
+  if (path === "/ranking") return { tab: "ranking" };
+  if (path === "/orders") return { tab: "orders" };
+  if (path === "/compliance/safety" || path === "/compliance/board") return { tab: "compliance" };
+  if (path === "/company") return { tab: "company" };
+  if (path === "/support") return { tab: "support" };
+  if (path.startsWith("/legal/")) return { tab: "legal" };
+  if (path === "/muse") return { tab: "mcp" };
+  return { tab: "catalog" };
+}
+
 export function MuseWorkspace({
+  currentPath,
   products,
   cart,
   user,
@@ -66,14 +98,20 @@ export function MuseWorkspace({
   onSavedCheckoutChanged,
   onNavigate,
 }: MuseWorkspaceProps) {
-  const [tab, setTab] = useState<MuseTab>("catalog");
+  const initialRoute = pathToMuseTab(currentPath);
+  const [tab, setTab] = useState<MuseTab>(initialRoute.tab);
+  const [detailSlug, setDetailSlug] = useState<string>(initialRoute.productSlug || "");
+  const [detailProduct, setDetailProduct] = useState<Product | null>(null);
+  const [detailReviews, setDetailReviews] = useState<Review[]>([]);
+  const [detailLoading, setDetailLoading] = useState(false);
+
   const [showImages, setShowImages] = useState(false); // OFF by default for ultra-low token/bandwidth
   const [category, setCategory] = useState("すべて");
   const [query, setQuery] = useState("");
   const [sortBy, setSortBy] = useState("ranking");
   const [page, setPage] = useState(1);
 
-  // Flat 1-Screen Checkout State (Zero modals, zero DOM detachment for Meta Muse Browser Sub-Agent)
+  // Flat 1-Screen Checkout State
   const [name, setName] = useState("");
   const [kana, setKana] = useState("");
   const [email, setEmail] = useState("");
@@ -98,7 +136,7 @@ export function MuseWorkspace({
   const [orderErr, setOrderErr] = useState("");
   const [completedOrder, setCompletedOrder] = useState<OrderRecord | null>(null);
 
-  // Orders lookup
+  // Orders lookup & cancel
   const [lookupOrderNo, setLookupOrderNo] = useState("");
   const [lookupEmail, setLookupEmail] = useState("");
   const [lookupResults, setLookupResults] = useState<OrderRecord[]>([]);
@@ -112,7 +150,39 @@ export function MuseWorkspace({
   const [boardAuthor, setBoardAuthor] = useState("");
   const [boardMsg, setBoardMsg] = useState("");
 
-  // Auto-fill ALL personal & payment info from Google-linked server profile!
+  // Compact Support inquiry
+  const [inqMsg, setInqMsg] = useState("");
+  const [inqOrderNo, setInqOrderNo] = useState("");
+  const [inqReceipt, setInqReceipt] = useState("");
+
+  const shippingForecast = useMemo(() => getJstShippingForecast(prefecture), [prefecture]);
+
+  // Synchronize URL path -> active Muse Mode view so /company?muse=1 etc. ALWAYS match!
+  useEffect(() => {
+    const mapped = pathToMuseTab(currentPath);
+    setTab(mapped.tab);
+    if (mapped.productSlug) {
+      setDetailSlug(mapped.productSlug);
+    }
+  }, [currentPath]);
+
+  // Load inline product detail when viewing /products/:slug in Muse Mode
+  useEffect(() => {
+    if (tab !== "detail" || !detailSlug) return;
+    setDetailLoading(true);
+    fetchProductDetail(detailSlug)
+      .then((res) => {
+        setDetailProduct(res.product);
+        setDetailReviews(res.reviews);
+      })
+      .catch(() => {
+        setDetailProduct(null);
+        setDetailReviews([]);
+      })
+      .finally(() => setDetailLoading(false));
+  }, [tab, detailSlug]);
+
+  // Auto-fill personal & payment info from Google-linked server profile
   useEffect(() => {
     if (savedCheckout) {
       setName(savedCheckout.customerName || user?.name || "");
@@ -147,6 +217,13 @@ export function MuseWorkspace({
     }
   }, [tab]);
 
+  const navigateMuse = (nextPath: string, nextTab: MuseTab, productSlug?: string) => {
+    setTab(nextTab);
+    if (productSlug) setDetailSlug(productSlug);
+    const sep = nextPath.includes("?") ? "&" : "?";
+    onNavigate(`${nextPath}${sep}muse=1`);
+  };
+
   const categories = useMemo(() => {
     const set = new Set<string>(["すべて"]);
     for (const p of products) set.add(p.category);
@@ -158,7 +235,7 @@ export function MuseWorkspace({
     let list = products.filter((p) => {
       if (category !== "すべて" && p.category !== category) return false;
       if (!q) return true;
-      return `${p.id} ${p.sku} ${p.name} ${p.brand} ${p.category}`.toLowerCase().includes(q);
+      return `${p.slug} ${p.sku} ${p.name} ${p.brand} ${p.category}`.toLowerCase().includes(q);
     });
     list = [...list];
     if (sortBy === "ranking") list.sort((a, b) => b.salesCount - a.salesCount);
@@ -169,7 +246,8 @@ export function MuseWorkspace({
   }, [products, category, query, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const paged = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const safePage = Math.min(page, totalPages);
+  const paged = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
   const subtotal = cart.reduce((s, i) => s + i.price * i.quantity, 0);
   const discount = couponResult?.valid ? couponResult.discount : 0;
@@ -200,6 +278,7 @@ export function MuseWorkspace({
     setOrderErr("");
     try {
       const order = await createOrder({
+        idempotencyKey: `muse-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         items: cart.map((i) => ({
           productId: i.productId,
           variantCode: i.variantCode,
@@ -254,35 +333,44 @@ export function MuseWorkspace({
   };
 
   return (
-    <div className="muse-shell" data-muse-workspace="active">
+    <div className="muse-shell" data-muse-workspace="active" data-current-path={currentPath}>
       <header className="muse-topbar">
         <div className="muse-topbar-row">
           <strong>Mono FIELD [MUSE MODE — 超軽量・低トークン操作UI]</strong>
           <span className="mono">
-            MCP: https://mono-field.pages.dev/mcp | 3,000円以上送料無料 | 50円=1pt
+            URL: {currentPath}?muse=1 | MCP: /mcp | {shippingForecast.shipHeadline}
           </span>
         </div>
         <nav className="muse-nav-row" aria-label="Museモード操作メニュー">
-          <button type="button" aria-pressed={tab === "catalog"} onClick={() => setTab("catalog")}>
+          <button type="button" aria-pressed={tab === "catalog" || tab === "detail"} onClick={() => navigateMuse("/", "catalog")}>
             商品一覧 ({products.length})
           </button>
-          <button type="button" aria-pressed={tab === "ranking"} onClick={() => setTab("ranking")}>
+          <button type="button" aria-pressed={tab === "ranking"} onClick={() => navigateMuse("/ranking", "ranking")}>
             売上ランキング
           </button>
           <button type="button" aria-pressed={tab === "checkout"} onClick={() => setTab("checkout")}>
             カート＆1画面決済 ({cartCount}点 / {formatYen(subtotal)})
           </button>
-          <button type="button" aria-pressed={tab === "orders"} onClick={() => setTab("orders")}>
-            注文照会・公式メール
+          <button type="button" aria-pressed={tab === "orders"} onClick={() => navigateMuse("/orders", "orders")}>
+            注文照会・キャンセル・メール
           </button>
-          <button type="button" aria-pressed={tab === "compliance"} onClick={() => setTab("compliance")}>
+          <button type="button" aria-pressed={tab === "compliance"} onClick={() => navigateMuse("/compliance/safety", "compliance")}>
             製品安全・社外掲示板
           </button>
-          <button type="button" aria-pressed={tab === "mcp"} onClick={() => setTab("mcp")}>
+          <button type="button" aria-pressed={tab === "company"} onClick={() => navigateMuse("/company", "company")}>
+            会社概要
+          </button>
+          <button type="button" aria-pressed={tab === "support"} onClick={() => navigateMuse("/support", "support")}>
+            サポート
+          </button>
+          <button type="button" aria-pressed={tab === "legal"} onClick={() => navigateMuse("/legal/tokushoho", "legal")}>
+            特商法・規約
+          </button>
+          <button type="button" aria-pressed={tab === "mcp"} onClick={() => navigateMuse("/muse", "mcp")}>
             MCP情報
           </button>
           <button type="button" onClick={() => setShowImages((v) => !v)}>
-            画像: {showImages ? "表示中" : "非表示(省トークン)"}
+            画像: {showImages ? "表示中" : "非表示"}
           </button>
           {user ? (
             <button type="button" onClick={onLogout}>
@@ -328,64 +416,158 @@ export function MuseWorkspace({
                 </select>
               </label>
               <span className="mono">
-                {filtered.length}件中 {(page - 1) * PAGE_SIZE + 1}-{Math.min(page * PAGE_SIZE, filtered.length)}件
+                {filtered.length === 0
+                  ? "該当する商品：0件"
+                  : `${filtered.length}件中 ${(safePage - 1) * PAGE_SIZE + 1}-${Math.min(safePage * PAGE_SIZE, filtered.length)}件`}
               </span>
+              {(query || category !== "すべて") && (
+                <button type="button" onClick={() => { setQuery(""); setCategory("すべて"); setPage(1); }}>
+                  リセット
+                </button>
+              )}
             </div>
 
-            <table className="muse-table">
-              <thead>
-                <tr>
-                  {showImages && <th>画像</th>}
-                  <th>ID/型番</th>
-                  <th>商品名・カテゴリ</th>
-                  <th>税込価格</th>
-                  <th>評価(件)</th>
-                  <th>在庫</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {paged.map((p) => (
-                  <tr key={p.id}>
-                    {showImages && (
-                      <td>
-                        <img src={p.imageUrl} alt={p.name} width={44} height={44} loading="lazy" decoding="async" />
-                      </td>
-                    )}
-                    <td className="mono">{p.id}<br />{p.sku}</td>
-                    <td>
-                      <button type="button" className="muse-link" onClick={() => { onExitMuseMode(); onNavigate(`/products/${p.id}`); }}>
-                        {p.name}
-                      </button>
-                      <div>{p.category} / {formatJapaneseDate(p.releaseDate)}発売</div>
-                    </td>
-                    <td className="mono"><strong>{formatYen(p.price)}</strong><br />+{Math.floor(p.price / 50)}pt</td>
-                    <td className="mono">★{p.avgRating.toFixed(2)} ({p.reviewCount})</td>
-                    <td className="mono">{p.stock < 100 ? `残${p.stock}` : "在庫あり"}</td>
-                    <td>
-                      <button type="button" onClick={() => onAddToCart(p, p.variants[0], 1, false)}>
-                        カート+1
-                      </button>{" "}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onAddToCart(p, p.variants[0], 1, false);
-                          setTab("checkout");
-                        }}
-                      >
-                        即購入
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            {filtered.length === 0 ? (
+              <div className="muse-box">該当する商品がありません。検索条件をリセットしてください。</div>
+            ) : (
+              <>
+                <table className="muse-table">
+                  <thead>
+                    <tr>
+                      {showImages && <th>画像</th>}
+                      <th>型番</th>
+                      <th>商品名・カテゴリ</th>
+                      <th>税込価格</th>
+                      <th>評価(件)</th>
+                      <th>在庫</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paged.map((p) => {
+                      const soldOut = p.stock <= 0;
+                      return (
+                        <tr key={p.id}>
+                          {showImages && (
+                            <td>
+                              <img src={p.imageUrl} alt={p.name} width={44} height={44} loading="lazy" decoding="async" />
+                            </td>
+                          )}
+                          <td className="mono">{p.sku}</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="muse-link"
+                              onClick={() => navigateMuse(getProductPath(p), "detail", p.slug || p.id)}
+                            >
+                              {p.name}
+                            </button>
+                            <div>{p.brand} / {p.category}</div>
+                          </td>
+                          <td className="mono"><strong>{formatYen(p.price)}</strong><br />+{Math.floor(p.price / 50)}pt</td>
+                          <td className="mono">★{p.avgRating.toFixed(2)} ({p.reviewCount})</td>
+                          <td className="mono">{soldOut ? "在庫切れ" : p.stock < 100 ? `残${p.stock}` : "在庫あり"}</td>
+                          <td>
+                            <button type="button" onClick={() => navigateMuse(getProductPath(p), "detail", p.slug || p.id)}>
+                              詳細
+                            </button>{" "}
+                            <button type="button" disabled={soldOut} onClick={() => onAddToCart(p, p.variants[0], 1, false)}>
+                              カート+1
+                            </button>{" "}
+                            <button
+                              type="button"
+                              disabled={soldOut}
+                              onClick={() => {
+                                onAddToCart(p, p.variants[0], 1, false);
+                                setTab("checkout");
+                              }}
+                            >
+                              即購入
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
 
-            <div className="muse-pager">
-              <button type="button" disabled={page <= 1} onClick={() => setPage((x) => x - 1)}>前へ</button>
-              <span className="mono">Page {page} / {totalPages}</span>
-              <button type="button" disabled={page >= totalPages} onClick={() => setPage((x) => x + 1)}>次へ</button>
+                <div className="muse-pager">
+                  <button type="button" disabled={safePage <= 1} onClick={() => setPage((x) => Math.max(1, x - 1))}>前へ</button>
+                  <span className="mono">Page {safePage} / {totalPages}</span>
+                  <button type="button" disabled={safePage >= totalPages} onClick={() => setPage((x) => Math.min(totalPages, x + 1))}>次へ</button>
+                </div>
+              </>
+            )}
+          </section>
+        )}
+
+        {tab === "detail" && (
+          <section aria-label="商品詳細（Muse軽量表示）">
+            <div style={{ marginBottom: "0.75rem" }}>
+              <button type="button" onClick={() => navigateMuse("/", "catalog")}>← 商品一覧へ戻る</button>
             </div>
+            {detailLoading ? (
+              <p>商品詳細を読み込み中...</p>
+            ) : !detailProduct ? (
+              <div className="muse-err">指定された商品が見つかりませんでした。</div>
+            ) : (
+              <div className="muse-box">
+                <h2 style={{ marginTop: 0 }}>{detailProduct.name}</h2>
+                <p className="mono">
+                  ブランド: {detailProduct.brand} | 型番: {detailProduct.sku} | カテゴリ: {detailProduct.category} | 価格: <strong>{formatYen(detailProduct.price)}</strong> (+{Math.floor(detailProduct.price / 50)}pt) | 在庫: {detailProduct.stock <= 0 ? "在庫切れ" : detailProduct.stock < 100 ? `残${detailProduct.stock}` : "在庫あり"}
+                </p>
+                <p>{shippingForecast.shipHeadline} ／ {shippingForecast.arrivalRangeLabel}</p>
+                <p>{detailProduct.description}</p>
+                <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1rem" }}>
+                  <button
+                    type="button"
+                    disabled={detailProduct.stock <= 0}
+                    onClick={() => onAddToCart(detailProduct, detailProduct.variants[0], 1, false)}
+                  >
+                    カートに追加 (+1)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={detailProduct.stock <= 0}
+                    onClick={() => {
+                      onAddToCart(detailProduct, detailProduct.variants[0], 1, false);
+                      setTab("checkout");
+                    }}
+                  >
+                    今すぐ購入（1画面決済へ）
+                  </button>
+                </div>
+
+                <h3>製品仕様</h3>
+                <table className="muse-table" style={{ marginBottom: "1rem" }}>
+                  <tbody>
+                    {detailProduct.specs.map((s) => (
+                      <tr key={s.label}>
+                        <th>{s.label}</th>
+                        <td>{s.value}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+
+                <h3>購入者レビュー（全{detailReviews.length}件・平均 ★{detailProduct.avgRating.toFixed(2)}）</h3>
+                <table className="muse-table">
+                  <thead>
+                    <tr><th>日付</th><th>評価</th><th>投稿者</th><th>件名・本文</th></tr>
+                  </thead>
+                  <tbody>
+                    {detailReviews.slice(0, 15).map((r) => (
+                      <tr key={r.id}>
+                        <td className="mono">{formatJapaneseDate(r.createdAt)}</td>
+                        <td className="mono">★{r.rating}</td>
+                        <td>{r.authorName}</td>
+                        <td><strong>{r.title}</strong> — {r.body}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
         )}
 
@@ -403,12 +585,16 @@ export function MuseWorkspace({
                   .map((p, i) => (
                     <tr key={p.id}>
                       <td className="mono"><strong>{i + 1}位</strong></td>
-                      <td>{p.name} ({p.sku})</td>
+                      <td>
+                        <button type="button" className="muse-link" onClick={() => navigateMuse(getProductPath(p), "detail", p.slug || p.id)}>
+                          {p.name} ({p.sku})
+                        </button>
+                      </td>
                       <td>{p.category}</td>
                       <td className="mono">{formatYen(p.price)}</td>
                       <td className="mono">★{p.avgRating.toFixed(2)} ({p.reviewCount})</td>
                       <td>
-                        <button type="button" onClick={() => { onAddToCart(p, p.variants[0], 1, false); setTab("checkout"); }}>
+                        <button type="button" disabled={p.stock <= 0} onClick={() => { onAddToCart(p, p.variants[0], 1, false); setTab("checkout"); }}>
                           購入へ
                         </button>
                       </td>
@@ -426,7 +612,7 @@ export function MuseWorkspace({
               <div className="muse-box">
                 <h3>注文完了：{completedOrder.orderNumber}</h3>
                 <p>合計：{formatYen(completedOrder.total)} ／ 獲得ポイント：+{completedOrder.pointsEarned}pt ／ 状態：{completedOrder.statusLabel}</p>
-                <p>購入時登録メールアドレス（<strong>{completedOrder.customer.email}</strong>）宛に2通の公式メールを発行しました：</p>
+                <p>購入時登録メールアドレス（<strong>{completedOrder.customer.email}</strong>）宛に公式メールを発行しました：</p>
                 <ul>
                   {(completedOrder.emails || []).map((em) => (
                     <li key={em.id}>
@@ -438,12 +624,12 @@ export function MuseWorkspace({
                     </li>
                   ))}
                 </ul>
-                <button type="button" onClick={() => { setCompletedOrder(null); setTab("catalog"); }}>商品一覧へ戻る</button>
+                <button type="button" onClick={() => { setCompletedOrder(null); navigateMuse("/", "catalog"); }}>商品一覧へ戻る</button>
               </div>
             ) : (
               <>
                 {cart.length === 0 ? (
-                  <p>カートは空です。<button type="button" onClick={() => setTab("catalog")}>商品を選ぶ</button></p>
+                  <p>カートは空です。<button type="button" onClick={() => navigateMuse("/", "catalog")}>商品を選ぶ</button></p>
                 ) : (
                   <table className="muse-table" style={{ marginBottom: "1rem" }}>
                     <thead><tr><th>商品</th><th>単価</th><th>数量(1-5)</th><th>小計</th><th>削除</th></tr></thead>
@@ -556,8 +742,8 @@ export function MuseWorkspace({
         )}
 
         {tab === "orders" && (
-          <section aria-label="注文照会・送信済み公式メール確認">
-            <h2>注文照会・送信済み公式メール（2通）</h2>
+          <section aria-label="注文照会・追跡・キャンセル・送信済み公式メール">
+            <h2>注文照会・追跡・出荷前キャンセル・送信済み公式メール</h2>
             <form
               className="muse-controls"
               onSubmit={async (e) => {
@@ -580,19 +766,42 @@ export function MuseWorkspace({
               <button type="submit">照会</button>
             </form>
             {lookupErr && <div className="muse-err">{lookupErr}</div>}
-            {lookupResults.map((o) => (
-              <div key={o.orderNumber} className="muse-box" style={{ marginBottom: "0.75rem" }}>
-                <strong>{o.orderNumber}</strong> | {o.statusLabel} | {formatYen(o.total)} | 宛先メール: {o.customer.email}
-                <ul>
-                  {(o.emails || []).map((em) => (
-                    <li key={em.id}>
-                      {em.subject}
-                      <details><summary>本文</summary><pre className="muse-pre">{em.textBody}</pre></details>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))}
+            {lookupResults.map((o) => {
+              const canCancel = ["awaiting_payment", "awaiting_bank_transfer", "awaiting_konbini", "paid"].includes(o.status);
+              return (
+                <div key={o.orderNumber} className="muse-box" style={{ marginBottom: "0.75rem" }}>
+                  <div>
+                    <strong>{o.orderNumber}</strong> | {o.statusLabel} | {formatYen(o.total)} | 宛先: {o.customer.email}
+                    {o.trackingNumber && <> | 追跡番号: <strong>{o.trackingNumber}</strong></>}
+                  </div>
+                  {canCancel && (
+                    <div style={{ marginTop: "0.4rem" }}>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const r = await cancelOrderApi(o.orderNumber, { email: o.customer.email, reason: "Museモードからの出荷前キャンセル" });
+                            setLookupResults((prev) => prev.map((x) => (x.orderNumber === o.orderNumber ? r.order : x)));
+                          } catch (err) {
+                            setLookupErr(err instanceof Error ? err.message : "キャンセル失敗");
+                          }
+                        }}
+                      >
+                        出荷前キャンセルを実行
+                      </button>
+                    </div>
+                  )}
+                  <ul>
+                    {(o.emails || []).map((em) => (
+                      <li key={em.id}>
+                        {em.subject}
+                        <details><summary>本文</summary><pre className="muse-pre">{em.textBody}</pre></details>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })}
           </section>
         )}
 
@@ -662,6 +871,76 @@ export function MuseWorkspace({
           </section>
         )}
 
+        {tab === "company" && (
+          <section aria-label="会社概要（Muse軽量表示）">
+            <h2>会社概要・運営体制（{COMPANY.legalName}）</h2>
+            <table className="muse-table">
+              <tbody>
+                <tr><th>商号</th><td>{COMPANY.legalName}（{COMPANY.englishName}）</td></tr>
+                <tr><th>代表者</th><td>{COMPANY.ceo}</td></tr>
+                <tr><th>本社所在地</th><td>{COMPANY.hq.postal} {COMPANY.hq.address}</td></tr>
+                <tr><th>適格請求書登録番号</th><td className="mono">{COMPANY.invoiceNumber}</td></tr>
+                <tr><th>資本金 / 設立</th><td>{COMPANY.capital} ／ {COMPANY.founded}</td></tr>
+                <tr><th>電話窓口</th><td className="mono">{COMPANY.contact.supportPhone}（{COMPANY.contact.supportHours}）</td></tr>
+                <tr><th>メール窓口</th><td className="mono">{COMPANY.contact.supportEmail}</td></tr>
+                <tr><th>振込先銀行口座</th><td>三菱UFJ銀行（0005）渋谷明治通支店（168）普通 4829103 カ）モノフィールド</td></tr>
+              </tbody>
+            </table>
+          </section>
+        )}
+
+        {tab === "support" && (
+          <section aria-label="お客様サポート（Muse軽量表示）">
+            <h2>お客様サポート・お問い合わせ</h2>
+            <p>電話：{COMPANY.contact.supportPhone}（{COMPANY.contact.supportHours}）／ メール：{COMPANY.contact.supportEmail}</p>
+            <form
+              className="muse-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                try {
+                  const res = await submitInquiry({
+                    category: "ご注文・発送状況・発送前キャンセルのご連絡",
+                    orderNumber: inqOrderNo.trim() || undefined,
+                    name: name || user?.name || "お客様",
+                    email: email || user?.email || "support@monofield.jp",
+                    message: inqMsg.trim(),
+                  });
+                  setInqReceipt(`受付完了：${res.ticketNumber}`);
+                  setInqMsg("");
+                } catch (err) {
+                  setInqReceipt(err instanceof Error ? err.message : "送信失敗");
+                }
+              }}
+            >
+              <fieldset>
+                <legend>クイックお問い合わせ送信</legend>
+                <label>注文番号（任意） <input value={inqOrderNo} onChange={(e) => setInqOrderNo(e.target.value)} /></label>
+                <label>お名前 <input required value={name} onChange={(e) => setName(e.target.value)} /></label>
+                <label>メール <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
+                <label>お問い合わせ内容 <textarea required value={inqMsg} onChange={(e) => setInqMsg(e.target.value)} /></label>
+                <button type="submit">送信する</button>
+                {inqReceipt && <div>{inqReceipt}</div>}
+              </fieldset>
+            </form>
+          </section>
+        )}
+
+        {tab === "legal" && (
+          <section aria-label="特定商取引法・規約・セキュリティ（Muse軽量表示）">
+            <h2>法務・特定商取引法・情報セキュリティ要旨（{currentPath}）</h2>
+            <pre className="muse-pre">
+              {`販売事業者: ${COMPANY.legalName} / 代表: ${COMPANY.ceo}
+所在地: ${COMPANY.hq.postal} ${COMPANY.hq.address}
+適格請求書登録番号: ${COMPANY.invoiceNumber}
+配送料: 税込3,000円以上全国無料（未満: 本州等660円 / 沖縄離島1,320円）
+出荷体制: 平日14:00まで当日出荷 / 土日祝・年末年始(12/30-1/3)は翌営業日出荷
+キャンセル: 出荷手配前はオンライン即時キャンセル・在庫戻入・全額返金対応
+返品・保証: 初期不良14日以内(当社送料負担) / 未開封返品30日以内 / 電気製品1年間国内店舗保証
+セキュリティ: TLS 1.3 / CSP / CSRF保護 / D1レート制限 / 不変監査ログ / 窓口 security@monofield.jp`}
+            </pre>
+          </section>
+        )}
+
         {tab === "mcp" && (
           <section aria-label="MCPサーバー接続情報">
             <h2>Mono FIELD 低トークン MCP サーバー</h2>
@@ -669,7 +948,7 @@ export function MuseWorkspace({
               {`Endpoint: https://mono-field.pages.dev/mcp (Streamable HTTP / JSON-RPC 2.0)
 Discovery: https://mono-field.pages.dev/.well-known/mcp.json
 Agent Doc: https://mono-field.pages.dev/llms.txt
-Tools (10): catalog, product, rankings, reviews, coupon, order, orders_lookup, account, support, compliance
+Tools (10): catalog, product, rankings, reviews, coupon, order, orders_lookup(lookup|cancel|return_request), account, support, compliance
 Company: ${COMPANY.legalName} (${COMPANY.invoiceNumber}) | Support: ${COMPANY.contact.supportPhone}`}
             </pre>
           </section>

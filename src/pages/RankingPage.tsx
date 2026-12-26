@@ -194,27 +194,31 @@ export function RankingPage({
             const rank = index + 1;
             const rankClass = rank === 1 ? "rank-1" : rank === 2 ? "rank-2" : rank === 3 ? "rank-3" : "rank-other";
             const defaultVariant = product.variants[0];
-            const showExactStock = product.stock < 100;
-            const isLowStock = product.stock <= 10;
+            const isSoldOut = product.stock <= 0;
+            const showExactStock = !isSoldOut && product.stock < 100;
+            const isLowStock = !isSoldOut && product.stock <= 10;
             const isWishlisted = wishlistIds.includes(product.id);
             const points = Math.floor(product.price / 50);
+            const prodPath = `/products/${product.slug || product.id}`;
 
             return (
               <article key={product.id} className="product-card ranking-card" data-rank={rank}>
                 <div
                   className="product-card-media"
-                  onClick={() => onNavigate(`/products/${product.id}`)}
+                  onClick={() => onNavigate(prodPath)}
                 >
                   <img src={product.imageUrl} alt={product.name} loading="lazy" />
                   <span className={`rank-badge ${rankClass}`} aria-label={`${selectedCategory}第${rank}位`}>
                     {rank}位
                   </span>
-                  <span className={`product-card-stock ${isLowStock ? "low" : ""}`}>
-                    {showExactStock
-                      ? isLowStock
-                        ? `残りわずか（残り ${product.stock}点）`
-                        : `残り在庫 ${product.stock}点`
-                      : "在庫あり"}
+                  <span className={`product-card-stock ${isSoldOut || isLowStock ? "low" : ""}`}>
+                    {isSoldOut
+                      ? "SOLD OUT（在庫切れ）"
+                      : showExactStock
+                        ? isLowStock
+                          ? `残りわずか（残り ${product.stock}点）`
+                          : `残り在庫 ${product.stock}点`
+                        : "在庫あり"}
                   </span>
                   <button
                     type="button"
@@ -243,18 +247,18 @@ export function RankingPage({
                   </div>
 
                   <h3 className="product-card-title">
-                    <button type="button" onClick={() => onNavigate(`/products/${product.id}`)}>
+                    <button type="button" onClick={() => onNavigate(prodPath)}>
                       {product.name}
                     </button>
                   </h3>
 
                   <p className="product-card-en">
-                    {product.sku} ／ {formatJapaneseDate(product.releaseDate)} 発売
+                    型番：{product.sku} ／ 取扱開始：{formatJapaneseDate(product.releaseDate)}
                   </p>
 
                   <button
                     type="button"
-                    onClick={() => onNavigate(`/products/${product.id}#reviews`)}
+                    onClick={() => onNavigate(`${prodPath}#reviews`)}
                     className="rating-inline"
                     style={{ background: "none", border: "none", padding: 0, width: "fit-content" }}
                   >
@@ -288,7 +292,7 @@ export function RankingPage({
                       </div>
                       <button
                         type="button"
-                        onClick={() => onNavigate(`/products/${product.id}`)}
+                        onClick={() => onNavigate(prodPath)}
                         style={{
                           background: "none",
                           border: "none",
@@ -306,13 +310,15 @@ export function RankingPage({
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
+                        disabled={isSoldOut}
                         onClick={() => onAddToCart(product, defaultVariant, 1, true)}
                       >
-                        カートに追加
+                        {isSoldOut ? "在庫切れ" : "カートに追加"}
                       </button>
                       <button
                         type="button"
                         className="btn btn-primary btn-sm"
+                        disabled={isSoldOut}
                         onClick={() => onBuyNow(product, defaultVariant, 1)}
                       >
                         今すぐ購入

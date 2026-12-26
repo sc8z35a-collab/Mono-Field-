@@ -1,4 +1,4 @@
-import { withSecurityHeaders } from "../server/api";
+import { applySecurityHeaders } from "../server/security";
 
 interface PagesMiddlewareContext {
   request: Request;
@@ -7,5 +7,5 @@ interface PagesMiddlewareContext {
 
 export async function onRequest(context: PagesMiddlewareContext): Promise<Response> {
   const response = await context.next();
-  return withSecurityHeaders(response);
+  return applySecurityHeaders(response);
 }

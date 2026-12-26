@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Stars } from "../components/Stars";
 import { COMPANY } from "../data/companyAndLegal";
-import { formatJapaneseDate, formatYen } from "../lib/format";
+import { formatYen, getJstShippingForecast, getProductPath } from "../lib/format";
 import type { Product, ProductVariant } from "../types";
 
 interface StorefrontPageProps {
@@ -12,6 +12,7 @@ interface StorefrontPageProps {
   firstCouponEligible: boolean;
   externalQuery?: string;
   externalCategory?: string;
+  onResetGlobalFilters?: () => void;
   onAcquireCoupon: (code: string, message: string) => void;
   onToggleWishlist: (productId: string) => void;
   onToggleMuseMode: (next: boolean) => void;
@@ -32,6 +33,7 @@ export function StorefrontPage({
   firstCouponEligible,
   externalQuery = "",
   externalCategory = "すべて",
+  onResetGlobalFilters,
   onAcquireCoupon,
   onToggleWishlist,
   onToggleMuseMode,
@@ -45,6 +47,8 @@ export function StorefrontPage({
   const [query, setQuery] = useState(externalQuery || "");
   const [page, setPage] = useState(1);
   const [showAllCatalog, setShowAllCatalog] = useState(false);
+
+  const shippingForecast = useMemo(() => getJstShippingForecast(), []);
 
   useEffect(() => {
     setQuery(externalQuery);
@@ -146,8 +150,9 @@ export function StorefrontPage({
     ];
   }, [products, rankedOverall]);
 
+  // Include ALL categories (including オーディオ) so zero categories are missing from pickup
   const categoryShowcaseRow = useMemo(() => {
-    const groups = categories.filter((c) => c.label !== "すべて").slice(0, 4);
+    const groups = categories.filter((c) => c.label !== "すべて");
     return groups.map((g) => ({
       category: g.label,
       count: g.count,
@@ -166,6 +171,7 @@ export function StorefrontPage({
         p.brand.toLowerCase().includes(q) ||
         p.englishName.toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
+        p.slug.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q) ||
         p.shortDescription.toLowerCase().includes(q)
       );
@@ -206,6 +212,7 @@ export function StorefrontPage({
     setSelectedBrand("すべて");
     setQuery("");
     setPage(1);
+    onResetGlobalFilters?.();
   };
 
   return (
@@ -217,7 +224,7 @@ export function StorefrontPage({
             <span className="ec-badge danger">公式クーポン</span>
             <span>
               税込6,000円以上で <strong>1,000円OFF（MF1000）</strong>
-              {firstCouponEligible ? " ／ 初回注文150円OFF（FIRST150）自動選択可" : ""}
+              {firstCouponEligible ? " ／ 初回注文150円OFF（FIRST150）自動選択可" : " ／ 50円ごとに1pt還元"}
               {" ／ "}税込3,000円以上で全国送料無料
             </span>
           </div>
@@ -240,6 +247,15 @@ export function StorefrontPage({
           </div>
         </div>
       </section>
+
+      {shippingForecast.yearEndNotice && (
+        <div style={{ background: "#fff8eb", borderBottom: "1px solid #f0d7a7", fontSize: "12px", color: "#6b4400" }}>
+          <div className="container" style={{ padding: "0.45rem 1.25rem", display: "flex", flexWrap: "wrap", gap: "0.5rem", justifyContent: "space-between" }}>
+            <span><strong>出荷スケジュール：</strong>{shippingForecast.shipHeadline}（{shippingForecast.arrivalRangeLabel}）</span>
+            <span>{shippingForecast.yearEndNotice}</span>
+          </div>
+        </div>
+      )}
 
       <div className="container" style={{ paddingTop: "1.1rem", paddingBottom: "3rem" }}>
         {/* Row 1: Commercial EC 4-Card 2x2 Bento Showcase (Matches Amazon.co.jp reference layout) */}
@@ -278,7 +294,7 @@ export function StorefrontPage({
                           key={entry.product.id}
                           type="button"
                           className="ec-sub-tile"
-                          onClick={() => onNavigate(`/products/${entry.product.id}`)}
+                          onClick={() => onNavigate(getProductPath(entry.product))}
                         >
                           <div className="ec-sub-img-wrap">
                             <img
@@ -306,10 +322,13 @@ export function StorefrontPage({
           </section>
         )}
 
-        {/* Row 2: 4-Column Category Quick Browse Row (Matches lower row of reference image) */}
+        {/* Row 2: All-Categories Quick Browse Grid (Includes Audio and every category) */}
         {!query && selectedCategory === "すべて" && selectedBrand === "すべて" && categoryShowcaseRow.length > 0 && (
           <section aria-label="カテゴリー別ピックアップ" style={{ marginBottom: "1.5rem" }}>
-            <div className="ec-bento-grid">
+            <div className="ec-bento-heading-row" style={{ marginBottom: "0.6rem" }}>
+              <h2 style={{ fontSize: "16px", fontWeight: 700, margin: 0 }}>カテゴリー別ピックアップ（全{categoryShowcaseRow.length}カテゴリー）</h2>
+            </div>
+            <div className="ec-bento-grid ec-category-grid">
               {categoryShowcaseRow.map((catCard) => (
                 <div key={catCard.category} className="ec-bento-card compact">
                   <div className="ec-bento-card-head">
@@ -333,7 +352,7 @@ export function StorefrontPage({
                         key={item.id}
                         type="button"
                         className="ec-sub-tile"
-                        onClick={() => onNavigate(`/products/${item.id}`)}
+                        onClick={() => onNavigate(getProductPath(item))}
                       >
                         <div className="ec-sub-img-wrap">
                           <img
@@ -381,7 +400,11 @@ export function StorefrontPage({
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", flexWrap: "wrap" }}>
               <span className="mono" style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>
-                表示：{visibleProducts.length} / {filteredProducts.length}件
+                {filteredProducts.length === 0
+                  ? "該当する商品：0件"
+                  : showAllCatalog || totalPages === 1
+                    ? `全 ${filteredProducts.length} 件を表示中`
+                    : `全 ${filteredProducts.length} 件中 ${(safePage - 1) * CATALOG_PAGE_SIZE + 1}〜${Math.min(safePage * CATALOG_PAGE_SIZE, filteredProducts.length)} 件を表示`}
               </span>
               {filteredProducts.length > CATALOG_PAGE_SIZE && (
                 <button
@@ -462,7 +485,7 @@ export function StorefrontPage({
                 <option value="recommended">おすすめ順</option>
                 <option value="reviews">口コミ件数が多い順</option>
                 <option value="rating">評価が高い順</option>
-                <option value="newest">発売日が新しい順</option>
+                <option value="newest">取扱開始が新しい順</option>
                 <option value="price_asc">価格が安い順</option>
                 <option value="price_desc">価格が高い順</option>
               </select>
@@ -475,7 +498,9 @@ export function StorefrontPage({
             </p>
           ) : filteredProducts.length === 0 ? (
             <div style={{ padding: "2.5rem 0", textAlign: "center", color: "var(--ink-muted)" }}>
-              <p style={{ margin: "0 0 0.85rem" }}>条件に一致する商品が見つかりませんでした。</p>
+              <p style={{ margin: "0 0 0.85rem" }}>
+                {query ? `「${query}」に一致する商品が見つかりませんでした。` : "条件に一致する商品が見つかりませんでした。"}
+              </p>
               <button type="button" className="btn btn-secondary btn-sm" onClick={resetFilters}>
                 絞り込み条件をリセット
               </button>
@@ -485,10 +510,12 @@ export function StorefrontPage({
               <div className="ec-product-grid">
                 {visibleProducts.map((product) => {
                   const defaultVariant = product.variants[0];
-                  const showExactStock = product.stock < 100;
-                  const isLowStock = product.stock <= 10;
+                  const isSoldOut = product.stock <= 0;
+                  const showExactStock = !isSoldOut && product.stock < 100;
+                  const isLowStock = !isSoldOut && product.stock <= 10;
                   const isWishlisted = wishlistIds.includes(product.id);
                   const points = Math.floor(product.price / 50);
+                  const prodPath = getProductPath(product);
 
                   return (
                     <article
@@ -498,7 +525,7 @@ export function StorefrontPage({
                     >
                       <div
                         className="ec-product-media"
-                        onClick={() => onNavigate(`/products/${product.id}`)}
+                        onClick={() => onNavigate(prodPath)}
                       >
                         <img
                           src={product.imageUrl}
@@ -509,6 +536,7 @@ export function StorefrontPage({
                           decoding="async"
                         />
                         <span className="ec-media-brand">{product.brand || product.sku}</span>
+                        {isSoldOut && <span className="sold-out-badge">SOLD OUT</span>}
                         <button
                           type="button"
                           className={`wishlist-heart-btn ${isWishlisted ? "active" : ""}`}
@@ -532,18 +560,18 @@ export function StorefrontPage({
                       <div className="ec-product-body">
                         <div className="ec-product-meta-row">
                           <span>{product.category}</span>
-                          <span className="mono">{formatJapaneseDate(product.releaseDate)}</span>
+                          <span className="mono">{product.sku}</span>
                         </div>
 
                         <h3 className="ec-product-title">
-                          <button type="button" onClick={() => onNavigate(`/products/${product.id}`)}>
+                          <button type="button" onClick={() => onNavigate(prodPath)}>
                             {product.name}
                           </button>
                         </h3>
 
                         <button
                           type="button"
-                          onClick={() => onNavigate(`/products/${product.id}#reviews`)}
+                          onClick={() => onNavigate(`${prodPath}#reviews`)}
                           className="rating-inline"
                           style={{ background: "none", border: "none", padding: 0, width: "fit-content" }}
                         >
@@ -559,27 +587,31 @@ export function StorefrontPage({
                         </div>
 
                         <div className="ec-stock-row">
-                          <span className={`ec-stock-label ${isLowStock ? "low" : ""}`}>
-                            {showExactStock
-                              ? isLowStock
-                                ? `残りわずか（残り ${product.stock}点）`
-                                : `残り在庫 ${product.stock}点`
-                              : "在庫あり"}
+                          <span className={`ec-stock-label ${isSoldOut || isLowStock ? "low" : ""}`}>
+                            {isSoldOut
+                              ? "在庫切れ（入荷待ち）"
+                              : showExactStock
+                                ? isLowStock
+                                  ? `残りわずか（残り ${product.stock}点）`
+                                  : `残り在庫 ${product.stock}点`
+                                : "在庫あり"}
                           </span>
-                          {product.price >= 3000 && <span className="ec-freeship-tag">送料無料</span>}
+                          {!isSoldOut && product.price >= 3000 && <span className="ec-freeship-tag">送料無料</span>}
                         </div>
 
                         <div className="ec-card-actions">
                           <button
                             type="button"
                             className="btn btn-cart btn-sm"
+                            disabled={isSoldOut}
                             onClick={() => onAddToCart(product, defaultVariant, 1, true)}
                           >
-                            カートに追加
+                            {isSoldOut ? "在庫切れ" : "カートに追加"}
                           </button>
                           <button
                             type="button"
                             className="btn btn-buy btn-sm"
+                            disabled={isSoldOut}
                             onClick={() => onBuyNow(product, defaultVariant, 1)}
                           >
                             今すぐ購入

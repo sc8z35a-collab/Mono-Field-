@@ -65,10 +65,18 @@ export interface OrderEmailPayload {
   }>;
 }
 
+export type OrderEmailType =
+  | "order_confirmation_invoice"
+  | "returns_refunds_warranty"
+  | "payment_confirmed"
+  | "shipment_dispatched"
+  | "order_cancelled"
+  | "rma_status_update";
+
 export interface StoredOrderEmail {
   id: number;
   orderNumber: string;
-  emailType: "order_confirmation_invoice" | "returns_refunds_warranty";
+  emailType: OrderEmailType;
   fromAddress: string;
   toAddress: string;
   subject: string;
@@ -529,6 +537,349 @@ export async function dispatchOrderOfficialEmails(
   return stored;
 }
 
+async function persistAndSendSingleEmail(
+  env: MailEnv,
+  params: {
+    orderNumber: string;
+    emailType: OrderEmailType;
+    fromAddress: string;
+    toAddress: string;
+    subject: string;
+    textBody: string;
+    htmlBody: string;
+    nowJstIso: string;
+  }
+): Promise<StoredOrderEmail> {
+  const recipient = params.toAddress.trim().toLowerCase();
+  const delivery = await attemptExternalDelivery(env, {
+    fromAddress: params.fromAddress,
+    toAddress: recipient,
+    subject: params.subject,
+    textBody: params.textBody,
+    htmlBody: params.htmlBody,
+  });
+
+  const insertRes = await env.DB.prepare(`
+    INSERT INTO order_emails (
+      order_number, email_type, from_address, to_address, subject,
+      text_body, html_body, delivery_status, delivery_provider, provider_message_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+    .bind(
+      params.orderNumber,
+      params.emailType,
+      params.fromAddress,
+      recipient,
+      params.subject,
+      params.textBody,
+      params.htmlBody,
+      delivery.status,
+      delivery.provider,
+      delivery.messageId,
+      params.nowJstIso
+    )
+    .run();
+
+  return {
+    id: Number(insertRes.meta.last_row_id || 0),
+    orderNumber: params.orderNumber,
+    emailType: params.emailType,
+    fromAddress: params.fromAddress,
+    toAddress: recipient,
+    subject: params.subject,
+    textBody: params.textBody,
+    htmlBody: params.htmlBody,
+    deliveryStatus: delivery.status,
+    deliveryProvider: delivery.provider,
+    providerMessageId: delivery.messageId,
+    createdAt: params.nowJstIso,
+  };
+}
+
+export interface LifecycleOrderBrief {
+  orderNumber: string;
+  customerName: string;
+  customerEmail: string;
+  total: number;
+  paymentMethodLabel: string;
+  shippingAddress: string;
+  itemsSummary: string[];
+}
+
+export async function dispatchPaymentConfirmedEmail(
+  env: MailEnv,
+  order: LifecycleOrderBrief,
+  nowJstIso: string
+): Promise<StoredOrderEmail> {
+  const fromAddress = "株式会社Mono FIELD 公式オンラインストア <orders@monofield.jp>";
+  const subject = `【Mono FIELD】ご入金確認のご連絡（ご注文番号：${order.orderNumber}）`;
+  const textBody = [
+    `${order.customerName} 様`,
+    "",
+    `平素より株式会社Mono FIELD公式オンラインストアをご利用いただき、誠にありがとうございます。`,
+    `下記ご注文につきまして、お支払い（${order.paymentMethodLabel}）のご入金を確認いたしました。`,
+    "",
+    `ご注文番号　：${order.orderNumber}`,
+    `ご入金確認額：${yen(order.total)}（税込）`,
+    `確認日時　　：${nowJstIso}`,
+    `お届け先　　：${order.shippingAddress}`,
+    "",
+    "【ご注文商品】",
+    ...order.itemsSummary.map((line) => `・${line}`),
+    "",
+    "これより提携3PL物流センターへ出荷指示を連携し、検品・梱包のうえ通常1〜2営業日以内にヤマト運輸宅急便にて出荷いたします。",
+    "出荷が完了いたしましたら、お問い合わせ伝票番号を記載した「発送完了通知メール」をお送りいたします。",
+    "",
+    "ご注文状況の確認・領収書発行：https://mono-field.pages.dev/orders",
+    "株式会社Mono FIELD カスタマーサポート（03-6412-8840／平日10:00〜18:00／support@monofield.jp）",
+  ].join("\n");
+
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic',sans-serif;color:#0f1111;line-height:1.7;">
+  <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
+    <div style="background:#131921;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD PAYMENT CONFIRMED</div><h1 style="margin:4px 0 0;font-size:18px;">ご入金確認のご連絡</h1></div>
+    <div style="padding:20px 22px;font-size:14px;">
+      <p>${escHtml(order.customerName)} 様</p>
+      <p>ご注文番号 <strong>${escHtml(order.orderNumber)}</strong> のご入金（<strong>${yen(order.total)}</strong>）を確認いたしました。検品・梱包のうえ、1〜2営業日以内に出荷いたします。</p>
+      <p style="font-size:12.5px;color:#565959;">出荷完了後、ヤマト運輸のお問い合わせ伝票番号を改めてメールにてご案内いたします。</p>
+    </div>
+  </div></body></html>`;
+
+  return persistAndSendSingleEmail(env, {
+    orderNumber: order.orderNumber,
+    emailType: "payment_confirmed",
+    fromAddress,
+    toAddress: order.customerEmail,
+    subject,
+    textBody,
+    htmlBody,
+    nowJstIso,
+  });
+}
+
+export async function dispatchShipmentEmail(
+  env: MailEnv,
+  order: LifecycleOrderBrief,
+  trackingNumber: string,
+  carrier: string,
+  nowJstIso: string
+): Promise<StoredOrderEmail> {
+  const fromAddress = "株式会社Mono FIELD 出荷管理センター <shipping@monofield.jp>";
+  const subject = `【Mono FIELD】商品発送完了・お荷物追跡番号のご案内（ご注文番号：${order.orderNumber}）`;
+  const cleanTrack = trackingNumber.replace(/\D/g, "");
+  const trackingUrl = `https://toi.kuronekoyamato.co.jp/cgi-bin/tneko?number01=${cleanTrack}`;
+
+  const textBody = [
+    `${order.customerName} 様`,
+    "",
+    `お待たせいたしました。ご注文いただきました商品の検品・梱包が完了し、本日出荷いたしましたのでご案内申し上げます。`,
+    "",
+    "================================================================",
+    "■ 配送・お荷物追跡情報",
+    "================================================================",
+    `ご注文番号　　　：${order.orderNumber}`,
+    `出荷完了日時　　：${nowJstIso}`,
+    `配送会社　　　　：${carrier}`,
+    `お問い合わせ番号：${trackingNumber}`,
+    `配送状況確認URL ：${trackingUrl}`,
+    `お届け先　　　　：${order.shippingAddress}`,
+    "",
+    "※配送会社のシステムへ追跡情報が反映されるまで、出荷通知後数時間ほどかかる場合がございます。",
+    "",
+    "【出荷商品】",
+    ...order.itemsSummary.map((line) => `・${line}`),
+    "",
+    "万一、お届けした商品に初期不良・輸送破損・不足等がございましたら、到着後14日以内にご注文照会ページまたはサポート窓口よりお知らせください（当社送料負担で交換・全額返金いたします）。",
+    "ご注文照会・返品/保証申請：https://mono-field.pages.dev/orders",
+    "株式会社Mono FIELD カスタマーサポート（03-6412-8840／平日10:00〜18:00／support@monofield.jp）",
+  ].join("\n");
+
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic',sans-serif;color:#0f1111;line-height:1.7;">
+  <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
+    <div style="background:#131921;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD SHIPMENT DISPATCHED</div><h1 style="margin:4px 0 0;font-size:18px;">商品発送完了・お荷物追跡番号のご案内</h1></div>
+    <div style="padding:20px 22px;font-size:14px;">
+      <p>${escHtml(order.customerName)} 様</p>
+      <p>ご注文番号 <strong>${escHtml(order.orderNumber)}</strong> の商品を <strong>${escHtml(carrier)}</strong> にて出荷いたしました。</p>
+      <div style="background:#f7f8f8;border:1px solid #d5d9d9;border-radius:6px;padding:12px 16px;margin:14px 0;">
+        <div><strong>お問い合わせ伝票番号：</strong><span style="font-family:monospace;font-size:16px;">${escHtml(trackingNumber)}</span></div>
+        <div style="margin-top:6px;"><a href="${escHtml(trackingUrl)}">ヤマト運輸 荷物お問い合わせシステムで配送状況を確認する</a></div>
+      </div>
+      <p style="font-size:12.5px;color:#565959;">お届け先：${escHtml(order.shippingAddress)}</p>
+    </div>
+  </div></body></html>`;
+
+  return persistAndSendSingleEmail(env, {
+    orderNumber: order.orderNumber,
+    emailType: "shipment_dispatched",
+    fromAddress,
+    toAddress: order.customerEmail,
+    subject,
+    textBody,
+    htmlBody,
+    nowJstIso,
+  });
+}
+
+export async function dispatchCancellationEmail(
+  env: MailEnv,
+  order: LifecycleOrderBrief,
+  reason: string,
+  refundAmount: number,
+  nowJstIso: string
+): Promise<StoredOrderEmail> {
+  const fromAddress = "株式会社Mono FIELD カスタマーサポート <support@monofield.jp>";
+  const subject = `【Mono FIELD】ご注文キャンセルおよびご返金手続き完了のお知らせ（ご注文番号：${order.orderNumber}）`;
+
+  const textBody = [
+    `${order.customerName} 様`,
+    "",
+    `下記ご注文のキャンセル手続きおよび在庫戻入・決済取消（ご返金）処理が完了いたしましたのでご案内いたします。`,
+    "",
+    `ご注文番号　：${order.orderNumber}`,
+    `処理日時　　：${nowJstIso}`,
+    `キャンセル理由：${reason}`,
+    `お支払い方法：${order.paymentMethodLabel}`,
+    `返金・取消額：${refundAmount > 0 ? `${yen(refundAmount)}（税込）` : "ご入金前キャンセルのためご請求なし"}`,
+    "",
+    refundAmount > 0
+      ? "・クレジットカード／PayPay決済の場合、決済取消データを送信済みです。カード会社の締め日により一度引き落とし後に翌月相殺返金となる場合がございます。"
+      : "・銀行振込／コンビニ支払い（ご入金前）のキャンセルとなりますため、お振込み・お支払いは不要です。",
+    "・本ご注文で付与されたポイントは自動的に取り消し（調整）となります。",
+    "",
+    "またのご利用を心よりお待ちしております。",
+    "株式会社Mono FIELD カスタマーサポート（03-6412-8840／平日10:00〜18:00／support@monofield.jp）",
+  ].join("\n");
+
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic',sans-serif;color:#0f1111;line-height:1.7;">
+  <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
+    <div style="background:#232f3e;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD ORDER CANCELLED</div><h1 style="margin:4px 0 0;font-size:18px;">ご注文キャンセル・返金手続き完了のお知らせ</h1></div>
+    <div style="padding:20px 22px;font-size:14px;">
+      <p>${escHtml(order.customerName)} 様</p>
+      <p>ご注文番号 <strong>${escHtml(order.orderNumber)}</strong> のキャンセル処理が完了しました。</p>
+      <p><strong>理由：</strong>${escHtml(reason)} ／ <strong>返金・決済取消額：</strong>${refundAmount > 0 ? yen(refundAmount) : "ご入金前のためご請求なし"}</p>
+    </div>
+  </div></body></html>`;
+
+  return persistAndSendSingleEmail(env, {
+    orderNumber: order.orderNumber,
+    emailType: "order_cancelled",
+    fromAddress,
+    toAddress: order.customerEmail,
+    subject,
+    textBody,
+    htmlBody,
+    nowJstIso,
+  });
+}
+
+export async function dispatchRmaStatusEmail(
+  env: MailEnv,
+  rma: {
+    rmaNumber: string;
+    orderNumber: string;
+    customerName: string;
+    customerEmail: string;
+    requestTypeLabel: string;
+    statusLabel: string;
+    shippingCostBearer: string;
+    refundAmount: number;
+    operatorNote?: string | null;
+  },
+  nowJstIso: string
+): Promise<StoredOrderEmail> {
+  const fromAddress = "株式会社Mono FIELD 返品・保証受付窓口 <support@monofield.jp>";
+  const subject = `【Mono FIELD】返品・交換・保証申請のご案内（受付番号：${rma.rmaNumber}／${rma.statusLabel}）`;
+  const shippingText =
+    rma.shippingCostBearer === "company"
+      ? "当社負担（ヤマト運輸着払いにてご返送ください）"
+      : "お客様ご負担（元払いにてご返送ください）";
+
+  const textBody = [
+    `${rma.customerName} 様`,
+    "",
+    `返品・交換・1年間国内店舗保証のお手続き状況をご案内いたします。`,
+    "",
+    "================================================================",
+    "■ 受付情報（RMA）",
+    "================================================================",
+    `受付番号（RMA）：${rma.rmaNumber}`,
+    `対象ご注文番号 ：${rma.orderNumber}`,
+    `申請区分　　　 ：${rma.requestTypeLabel}`,
+    `現在の状況　　 ：${rma.statusLabel}`,
+    `返送料負担区分 ：${shippingText}`,
+    ...(rma.refundAmount > 0 ? [`ご返金予定／確定額：${yen(rma.refundAmount)}（税込）`] : []),
+    ...(rma.operatorNote ? [`担当オペレーター連絡事項：${rma.operatorNote}`] : []),
+    `更新日時　　　 ：${nowJstIso}`,
+    "",
+    "【返送先（返送が必要な場合・必ずメモに受付番号を同梱してください）】",
+    "株式会社Mono FIELD 返品・検品受付係（提携物流センター内）",
+    "〒272-0127 千葉県市川市塩浜2-18-3 ロジポート市川 3F 提携物流センター内",
+    `同梱記載事項：受付番号 ${rma.rmaNumber} ／ ご注文番号 ${rma.orderNumber}`,
+    "",
+    "進捗確認：https://mono-field.pages.dev/orders",
+    "株式会社Mono FIELD カスタマーサポート（03-6412-8840／平日10:00〜18:00／support@monofield.jp）",
+  ].join("\n");
+
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic',sans-serif;color:#0f1111;line-height:1.7;">
+  <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
+    <div style="background:#232f3e;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD RMA SUPPORT</div><h1 style="margin:4px 0 0;font-size:18px;">返品・交換・保証申請のご案内（${escHtml(rma.statusLabel)}）</h1></div>
+    <div style="padding:20px 22px;font-size:14px;">
+      <p>${escHtml(rma.customerName)} 様</p>
+      <p>受付番号 <strong>${escHtml(rma.rmaNumber)}</strong>（ご注文番号：${escHtml(rma.orderNumber)}）のステータスを更新いたしました。</p>
+      <div style="background:#f7f8f8;border:1px solid #d5d9d9;border-radius:6px;padding:12px 16px;margin:12px 0;font-size:13px;">
+        <div><strong>申請区分：</strong>${escHtml(rma.requestTypeLabel)}</div>
+        <div><strong>現在の状況：</strong>${escHtml(rma.statusLabel)}</div>
+        <div><strong>返送料負担：</strong>${escHtml(shippingText)}</div>
+        ${rma.operatorNote ? `<div><strong>担当者メモ：</strong>${escHtml(rma.operatorNote)}</div>` : ""}
+      </div>
+    </div>
+  </div></body></html>`;
+
+  return persistAndSendSingleEmail(env, {
+    orderNumber: rma.orderNumber,
+    emailType: "rma_status_update",
+    fromAddress,
+    toAddress: rma.customerEmail,
+    subject,
+    textBody,
+    htmlBody,
+    nowJstIso,
+  });
+}
+
+export async function resendStoredOrderEmail(
+  env: MailEnv,
+  emailId: number,
+  nowJstIso: string
+): Promise<StoredOrderEmail | null> {
+  const row = await env.DB.prepare(
+    `SELECT id, order_number, email_type, from_address, to_address, subject, text_body, html_body
+     FROM order_emails WHERE id = ?`
+  )
+    .bind(emailId)
+    .first<{
+      id: number;
+      order_number: string;
+      email_type: OrderEmailType;
+      from_address: string;
+      to_address: string;
+      subject: string;
+      text_body: string;
+      html_body: string;
+    }>();
+  if (!row) return null;
+
+  return persistAndSendSingleEmail(env, {
+    orderNumber: row.order_number,
+    emailType: row.email_type,
+    fromAddress: row.from_address,
+    toAddress: row.to_address,
+    subject: row.subject.startsWith("【再送】") ? row.subject : `【再送】${row.subject}`,
+    textBody: row.text_body,
+    htmlBody: row.html_body,
+    nowJstIso,
+  });
+}
+
 export async function getEmailsForOrders(
   db: D1Database,
   orderNumbers: string[]
@@ -545,7 +896,7 @@ export async function getEmailsForOrders(
     .all<{
       id: number;
       order_number: string;
-      email_type: "order_confirmation_invoice" | "returns_refunds_warranty";
+      email_type: OrderEmailType;
       from_address: string;
       to_address: string;
       subject: string;

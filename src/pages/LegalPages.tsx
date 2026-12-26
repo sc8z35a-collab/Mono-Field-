@@ -1,6 +1,6 @@
 import { COMPANY } from "../data/companyAndLegal";
 
-export type LegalSlug = "tokushoho" | "terms" | "privacy" | "returns" | "shipping";
+export type LegalSlug = "tokushoho" | "terms" | "privacy" | "returns" | "shipping" | "security";
 
 interface LegalPagesProps {
   slug: LegalSlug;
@@ -13,6 +13,7 @@ const LEGAL_NAV: Array<{ slug: LegalSlug; path: string; label: string }> = [
   { slug: "privacy", path: "/legal/privacy", label: "プライバシーポリシー" },
   { slug: "returns", path: "/legal/returns", label: "返品・交換・1年間店舗保証" },
   { slug: "shipping", path: "/legal/shipping", label: "ご利用ガイド（配送・決済・特典）" },
+  { slug: "security", path: "/legal/security", label: "情報セキュリティ基本方針" },
 ];
 
 export function LegalPages({ slug, onNavigate }: LegalPagesProps) {
@@ -85,6 +86,7 @@ export function LegalPages({ slug, onNavigate }: LegalPagesProps) {
           {slug === "privacy" && <PrivacyContent onNavigate={onNavigate} />}
           {slug === "returns" && <ReturnsContent />}
           {slug === "shipping" && <ShippingContent onNavigate={onNavigate} />}
+          {slug === "security" && <SecurityPolicyContent onNavigate={onNavigate} />}
         </article>
       </div>
     </div>
@@ -684,3 +686,85 @@ function ShippingContent({ onNavigate }: { onNavigate: (path: string) => void })
     </>
   );
 }
+
+function SecurityPolicyContent({ onNavigate }: { onNavigate: (path: string) => void }) {
+  return (
+    <>
+      <div className="eyebrow">INFORMATION SECURITY POLICY</div>
+      <h1>情報セキュリティ基本方針</h1>
+      <div className="legal-updated">制定日：2024年4月1日 ／ 最終改定日：2026年12月25日</div>
+
+      <p>
+        {COMPANY.legalName}（以下「当社」といいます）は、公式オンラインストア「Mono FIELD」および関連する注文管理・会員連携サービスにおいてお預かりするお客様の個人情報・取引情報および当社の情報資産をあらゆる脅威から保護するため、以下の情報セキュリティ基本方針を定め、全役職員および業務委託先がこれを遵守いたします。
+      </p>
+
+      <h2>1. 情報セキュリティ管理体制</h2>
+      <p>
+        当社は代表取締役および情報セキュリティ管理責任者（CISO）を中心に情報セキュリティ委員会を設置し、法令・ガイドライン（個人情報保護法、不正アクセス禁止法、割賦販売法・クレジット取引セキュリティ対策協議会ガイドライン等）に基づくリスク評価および年次内部監査を継続的に実施しています。
+      </p>
+
+      <h2>2. 通信暗号化・Webアプリケーション防御</h2>
+      <div className="table-wrapper" tabIndex={0} role="region" aria-label="技術的安全管理措置一覧">
+        <table className="data-table">
+          <tbody>
+            <tr>
+              <th>通信経路の暗号化</th>
+              <td>全ページおよびAPIエンドポイントで常時HTTPS（TLS 1.3）および HSTS（HTTP Strict Transport Security）を強制し、盗聴・改ざんを防止しています。</td>
+            </tr>
+            <tr>
+              <th>ブラウザ防御ヘッダー</th>
+              <td>Content-Security-Policy（CSP）、X-Content-Type-Options、X-Frame-Options、Referrer-Policy、Permissions-Policy を全レスポンスに付与し、XSSやクリックジャッキングを抑止しています。</td>
+            </tr>
+            <tr>
+              <th>CSRF・セッション保護</th>
+              <td>状態変更を伴うリクエストに対して Origin / Sec-Fetch-Site 検証を実施し、認証セッションCookieには HttpOnly・Secure・SameSite 属性を厳格に適用しています。</td>
+            </tr>
+            <tr>
+              <th>不正アクセス・レート制限</th>
+              <td>注文確定・レビュー投稿・お問い合わせ・社外掲示板・管理ログイン等のエンドポイントにスライディングウィンドウ方式のレート制限を適用し、総当たり攻撃・自動スパム投稿を遮断しています。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>3. 決済情報の保護および二重課金防止</h2>
+      <ul>
+        <li>クレジットカードのセキュリティコード（CVV/CVC）は決済認証時のみ一時処理し、当社データベースへ一切保存いたしません。</li>
+        <li>全ての決済リクエストには冪等キー（Idempotency Key）を割り当て、通信再送による二重注文・二重課金を防止するとともに、決済取引台帳（承認・売上計上・取消・返金）を分離記録しています。</li>
+        <li>在庫引当はデータベース上で原子的な条件付き更新（在庫数チェック付き引当）により実行し、同時注文による欠品・過剰受注を防止しています。</li>
+      </ul>
+
+      <h2>4. 権限管理・監査ログ</h2>
+      <ul>
+        <li>受注・出荷・在庫・返金・コンプライアンス対応を行う運営管理システムには、ロールベースアクセス制御（RBAC）および有効期限付きセッション管理を導入しています。</li>
+        <li>注文ステータス変更、入金確認、出荷番号登録、在庫調整、返金処理、管理ログイン等の重要操作はすべて改ざん不可の操作監査ログに日時・担当者・対象リソースとともに記録・保全しています。</li>
+      </ul>
+
+      <h2>5. インシデント対応および脆弱性報告窓口</h2>
+      <p>
+        万一、情報漏えい・不正アクセス等のセキュリティインシデントが発生または疑われる場合には、直ちに影響範囲の隔離・原因究明・二次被害防止措置を講じ、関係法令に基づき個人情報保護委員会および対象のお客様へ速やかにご報告いたします。
+      </p>
+      <div className="bank-info-box">
+        <strong>情報セキュリティ・脆弱性報告窓口（CSIRT）</strong>
+        <div style={{ marginTop: "0.35rem", fontSize: "13px", lineHeight: 1.7 }}>
+          <div>担当部署：{COMPANY.legalName} 情報セキュリティ推進室</div>
+          <div>連絡先メール：<span className="mono">security@monofield.jp</span></div>
+          <div>受付時間：24時間メール受付（重大インシデントは緊急対応チームが即時確認）</div>
+        </div>
+      </div>
+
+      <p style={{ marginTop: "1rem" }}>
+        個人情報の取扱い・開示請求については{" "}
+        <button
+          type="button"
+          onClick={() => onNavigate("/legal/privacy")}
+          style={{ background: "none", border: "none", padding: 0, textDecoration: "underline", fontWeight: 600 }}
+        >
+          プライバシーポリシー
+        </button>{" "}
+        をあわせてご確認ください。
+      </p>
+    </>
+  );
+}
+

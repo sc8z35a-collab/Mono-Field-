@@ -1,6 +1,12 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { COMPANY } from "../data/companyAndLegal";
-import { createOrder, fetchSavedCheckoutApi, saveCheckoutProfileApi, validateCoupon } from "../lib/api";
+import {
+  checkFirstOrderEligibility,
+  createOrder,
+  fetchSavedCheckoutApi,
+  saveCheckoutProfileApi,
+  validateCoupon,
+} from "../lib/api";
 import {
   DELIVERY_TIME_SLOTS,
   JAPAN_PREFECTURES,
@@ -9,6 +15,7 @@ import {
   formatCardExpiryDisplay,
   formatCardNumberDisplay,
   formatYen,
+  getJstShippingForecast,
 } from "../lib/format";
 import type {
   CartItem,
@@ -81,14 +88,43 @@ export function CheckoutDialog({
   const [konbiniStore, setKonbiniStore] = useState<string>(KONBINI_STORES[0]);
   const [agreedTerms, setAgreedTerms] = useState(false);
 
-  // Coupon inside checkout
+  // Coupon inside checkout + live email eligibility sync
   const [couponInput, setCouponInput] = useState(appliedCoupon?.code || "");
   const [couponMsg, setCouponMsg] = useState("");
+  const [emailFirstEligible, setEmailFirstEligible] = useState<boolean>(firstCouponEligible);
 
-  // Submission & completed order
+  // Idempotency key & submission state
+  const [idempotencyKey, setIdempotencyKey] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [completedOrder, setCompletedOrder] = useState<OrderRecord | null>(null);
+
+  const effectiveFirstEligible = firstCouponEligible && emailFirstEligible;
+  const shippingForecast = useMemo(() => getJstShippingForecast(prefecture), [prefecture]);
+
+  useEffect(() => {
+    setEmailFirstEligible(firstCouponEligible);
+  }, [firstCouponEligible]);
+
+  useEffect(() => {
+    const trimmed = email.trim();
+    if (!open || !trimmed || !trimmed.includes("@")) return;
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      checkFirstOrderEligibility(trimmed).then((ok) => {
+        if (cancelled) return;
+        setEmailFirstEligible(ok);
+        if (!ok && appliedCoupon?.code === "FIRST150") {
+          onApplyCoupon(null);
+          setCouponMsg("ご入力のメールアドレスには過去のご注文履歴があるため、初回限定クーポン（FIRST150）を解除しました。");
+        }
+      });
+    }, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [email, open]);
 
   const applySavedProfile = (profile: SavedCheckoutProfile | null, fallbackUser: { name: string; email: string } | null) => {
     if (profile) {
@@ -124,7 +160,6 @@ export function CheckoutDialog({
       );
       setHasServerSavedCard(cardComplete);
       setHasServerSavedAddress(addrComplete);
-      // Keep card inputs neatly filled; if saved card exists, keep summary card ready so zero re-entry is needed
       setCardFormExpanded(false);
     } else {
       setHasServerSavedCard(false);
@@ -143,10 +178,11 @@ export function CheckoutDialog({
     if (open && !dlg.open) {
       setStep(1);
       setErrorMessage("");
+      setCouponMsg("");
       setCompletedOrder(null);
       setCouponInput(appliedCoupon?.code || "");
+      setIdempotencyKey(`idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       if (user) {
-        // Apply immediately from cached prop, then refresh latest from server
         applySavedProfile(savedCheckout, user);
         fetchSavedCheckoutApi()
           .then((latest) => {
@@ -274,6 +310,7 @@ export function CheckoutDialog({
       }
 
       const order = await createOrder({
+        idempotencyKey,
         items: items.map((i) => ({
           productId: i.productId,
           variantCode: i.variantCode,
@@ -308,7 +345,6 @@ export function CheckoutDialog({
         },
       });
 
-      // Clear card inputs from client state for guest orders; logged-in users retain server-synced profile
       if (!user) {
         setCardNumber("");
         setCardExp("");
@@ -365,7 +401,15 @@ export function CheckoutDialog({
                 </div>
               )}
             </div>
-            <ReceiptView order={completedOrder} showPrintButton />
+            <ReceiptView
+              order={completedOrder}
+              showPrintButton
+              onOrderUpdated={(updated) => setCompletedOrder(updated)}
+              onNavigate={(p) => {
+                onClose();
+                onNavigateLegal(p);
+              }}
+            />
             <div className="no-print" style={{ marginTop: "1.25rem", display: "flex", justifyContent: "flex-end", gap: "0.75rem" }}>
               <button
                 type="button"
@@ -584,12 +628,14 @@ export function CheckoutDialog({
                   <div className="form-grid">
                     <div className="field">
                       <label htmlFor="co-date">お届け希望日（任意）</label>
-                      <span id="co-date-hint" className="field-hint">未指定の場合は最短出荷となります</span>
+                      <span id="co-date-hint" className="field-hint">
+                        未指定時は最短 {shippingForecast.shipDateLabel} 出荷（{shippingForecast.arrivalRangeLabel}）
+                      </span>
                       <input
                         id="co-date"
                         type="date"
-                        min="2026-12-27"
-                        max="2027-01-31"
+                        min={shippingForecast.minDeliveryDateIso}
+                        max={shippingForecast.maxDeliveryDateIso}
                         aria-describedby="co-date-hint"
                         value={deliveryDate}
                         onChange={(e) => setDeliveryDate(e.target.value)}
@@ -1131,7 +1177,7 @@ export function CheckoutDialog({
                   クーポン選択・コード入力
                 </label>
 
-                {firstCouponEligible && (
+                {effectiveFirstEligible && (
                   <div className="first-coupon-card" style={{ padding: "0.55rem 0.65rem", marginBottom: "0.55rem" }}>
                     <div style={{ fontSize: "11.5px" }}>
                       <strong style={{ color: "var(--accent-moss)", display: "block" }}>
@@ -1176,9 +1222,12 @@ export function CheckoutDialog({
                   <input
                     id="co-coupon"
                     type="text"
-                    placeholder="FIRST150 / MF1000 / MEMBER3"
+                    placeholder={effectiveFirstEligible ? "FIRST150 / MF1000 / MEMBER3" : "MF1000 / MEMBER3"}
                     value={couponInput}
-                    onChange={(e) => setCouponInput(e.target.value)}
+                    onChange={(e) => {
+                      setCouponInput(e.target.value);
+                      if (couponMsg) setCouponMsg("");
+                    }}
                     style={{ flex: 1, minWidth: 0, border: "1px solid var(--border-strong)", padding: "0.45rem 0.6rem", fontSize: "12.5px" }}
                   />
                   <button

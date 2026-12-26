@@ -22,6 +22,7 @@ export interface ProductFeature {
 
 export interface Product {
   id: string;
+  slug: string;
   sku: string;
   brand: string;
   name: string;
@@ -75,6 +76,7 @@ export interface RankingsResponse {
 
 export interface CartItem {
   productId: string;
+  slug?: string;
   sku: string;
   name: string;
   imageUrl: string;
@@ -128,10 +130,18 @@ export interface OrderItem {
   imageUrl: string;
 }
 
+export type OrderEmailType =
+  | "order_confirmation_invoice"
+  | "returns_refunds_warranty"
+  | "payment_confirmed"
+  | "shipment_dispatched"
+  | "order_cancelled"
+  | "rma_status_update";
+
 export interface OrderEmailRecord {
   id: number;
   orderNumber: string;
-  emailType: "order_confirmation_invoice" | "returns_refunds_warranty";
+  emailType: OrderEmailType;
   fromAddress: string;
   toAddress: string;
   subject: string;
@@ -143,10 +153,56 @@ export interface OrderEmailRecord {
   createdAt: string;
 }
 
+export interface PaymentTransactionRecord {
+  transactionId: string;
+  txnType: string;
+  gateway: string;
+  amount: number;
+  currency: string;
+  status: string;
+  maskedAccount: string | null;
+  authCode: string | null;
+  note: string | null;
+  createdAt: string;
+}
+
+export interface ReturnRequestRecord {
+  rmaNumber: string;
+  orderNumber: string;
+  requestType: "defect_exchange" | "defect_refund" | "customer_return" | "warranty_1yr" | string;
+  requestTypeLabel: string;
+  reasonCategory: string;
+  reasonDetail: string;
+  refundAmount: number;
+  status: string;
+  statusLabel: string;
+  shippingCostBearer: "company" | "customer" | string;
+  operatorNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrderInquiryBrief {
+  ticketNumber: string;
+  category: string;
+  message: string;
+  status: string;
+  createdAt: string;
+}
+
 export interface OrderRecord {
   orderNumber: string;
   status: string;
   statusLabel: string;
+  paymentStatus?: string;
+  paymentDueAt?: string | null;
+  trackingNumber?: string | null;
+  carrier?: string | null;
+  shippedAt?: string | null;
+  deliveredAt?: string | null;
+  cancelledAt?: string | null;
+  cancelReason?: string | null;
+  refundedAmount?: number;
   customer: {
     name: string;
     kana: string;
@@ -176,7 +232,11 @@ export interface OrderRecord {
   pointsEarned: number;
   items: OrderItem[];
   emails?: OrderEmailRecord[];
+  transactions?: PaymentTransactionRecord[];
+  returnRequests?: ReturnRequestRecord[];
+  inquiries?: OrderInquiryBrief[];
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface AuthUser {

@@ -16,6 +16,7 @@ import {
 } from "./lib/firebaseAuth";
 import { initModernWebEnhancements } from "./lib/formA11y";
 import { AccountPage } from "./pages/AccountPage";
+import { AdminPage } from "./pages/AdminPage";
 import { CompanyPage } from "./pages/CompanyPage";
 import { ExternalBoardPage } from "./pages/ExternalBoardPage";
 import { LegalPages, type LegalSlug } from "./pages/LegalPages";
@@ -104,7 +105,13 @@ export function App() {
 
   const [toast, setToast] = useState<string | null>(null);
 
-  const firstCouponEligible = user ? serverFirstEligible : !localFirstUsed;
+  const hasNonCancelledLocalOrder = useMemo(
+    () => recentOrders.some((o) => o.status !== "cancelled"),
+    [recentOrders]
+  );
+  const firstCouponEligible = user
+    ? serverFirstEligible
+    : !localFirstUsed && !hasNonCancelledLocalOrder;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -179,6 +186,12 @@ export function App() {
 
   useEffect(() => {
     const onPopState = () => {
+      const qs = new URLSearchParams(window.location.search);
+      if (qs.get("muse") === "1" || qs.get("mode") === "muse") {
+        setMuseMode(true);
+      } else if (qs.get("muse") === "0") {
+        setMuseMode(false);
+      }
       setPath(window.location.pathname || "/");
       window.scrollTo({ top: 0, behavior: "auto" });
     };
@@ -209,18 +222,19 @@ export function App() {
   }, [products]);
 
   useEffect(() => {
-    if (museMode) {
+    if (museMode && path !== "/admin") {
       document.title = "Mono FIELD [Museモード — 低トークン操作UI]";
       return;
     }
     if (path === "/") document.title = "Mono FIELD | 公式オンラインストア";
+    else if (path === "/admin") document.title = "運営管理コンソール（OMS・WMS・RMA） | Mono FIELD";
     else if (path === "/ranking") document.title = "売上ランキング | Mono FIELD";
     else if (path === "/compliance/safety") document.title = "製品安全への取り組み | Mono FIELD";
     else if (path === "/compliance/board") document.title = "社外掲示板（公開ボード） | Mono FIELD";
     else if (path === "/muse") document.title = "Museモード・MCPサーバー接続ガイド | Mono FIELD";
     else if (path.startsWith("/products/")) {
-      const id = path.replace("/products/", "");
-      const found = products.find((p) => p.id === id);
+      const slugOrId = decodeURIComponent(path.replace("/products/", "").replace(/\/$/, ""));
+      const found = products.find((p) => p.slug === slugOrId || p.id === slugOrId);
       document.title = found ? `${found.name} | Mono FIELD` : "商品詳細 | Mono FIELD";
     } else if (path === "/company") document.title = "会社概要・運営体制 | 株式会社Mono FIELD";
     else if (path === "/support") document.title = "ヘルプセンター・お客様サポート | Mono FIELD";
@@ -231,21 +245,30 @@ export function App() {
     else if (path === "/legal/privacy") document.title = "プライバシーポリシー | Mono FIELD";
     else if (path === "/legal/returns") document.title = "返品・交換・返金・1年間店舗保証 | Mono FIELD";
     else if (path === "/legal/shipping") document.title = "ご利用ガイド（配送・決済・クーポン） | Mono FIELD";
+    else if (path === "/legal/security") document.title = "情報セキュリティ基本方針 | Mono FIELD";
   }, [path, products, museMode]);
 
-  const navigate = useCallback((nextUrl: string) => {
-    const [nextPath, hash] = nextUrl.split("#");
-    const targetPath = nextPath || "/";
-    window.history.pushState({}, "", nextUrl);
-    setPath(targetPath);
-    if (hash) {
-      window.setTimeout(() => {
-        document.getElementById(hash)?.scrollIntoView({ behavior: "smooth" });
-      }, 120);
-    } else {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    }
-  }, []);
+  const navigate = useCallback(
+    (nextUrl: string) => {
+      const url = new URL(nextUrl, window.location.origin);
+      if (museMode && url.pathname !== "/admin" && url.searchParams.get("muse") !== "0") {
+        url.searchParams.set("muse", "1");
+      }
+      const targetPath = url.pathname || "/";
+      const finalUrl = `${targetPath}${url.search}${url.hash}`;
+      window.history.pushState({}, "", finalUrl);
+      setPath(targetPath);
+      const hash = url.hash ? url.hash.slice(1) : "";
+      if (hash) {
+        window.setTimeout(() => {
+          document.getElementById(hash)?.scrollIntoView({ behavior: "smooth" });
+        }, 120);
+      } else {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    },
+    [museMode]
+  );
 
   const handleToggleMuseMode = (next: boolean) => {
     setMuseMode(next);
@@ -394,18 +417,31 @@ export function App() {
   const handleOrderComplete = (order: OrderRecord) => {
     setCart([]);
     setAppliedCoupon(null);
-    if (order.couponCode === "FIRST150") {
-      setLocalFirstUsed(true);
-      try {
-        localStorage.setItem(FIRST_COUPON_USED_KEY, "true");
-      } catch {
-        // ignore
-      }
+    setLocalFirstUsed(true);
+    setServerFirstEligible(false);
+    try {
+      localStorage.setItem(FIRST_COUPON_USED_KEY, "true");
+    } catch {
+      // ignore
     }
     setRecentOrders((prev) => [order, ...prev.filter((o) => o.orderNumber !== order.orderNumber)].slice(0, 15));
     loadProducts();
     refreshAuth();
   };
+
+  const handleOrderUpdated = useCallback(
+    (updated: OrderRecord) => {
+      setRecentOrders((prev) => {
+        const exists = prev.some((o) => o.orderNumber === updated.orderNumber);
+        return exists
+          ? prev.map((o) => (o.orderNumber === updated.orderNumber ? updated : o))
+          : [updated, ...prev].slice(0, 15);
+      });
+      loadProducts();
+      refreshAuth();
+    },
+    [loadProducts, refreshAuth]
+  );
 
   const handleSaveCookiePrefs = (next: CookiePrefs) => {
     setCookiePrefs(next);
@@ -418,9 +454,10 @@ export function App() {
   };
 
   // Ultra-low-token, Accessibility-Tree-optimized Muse Mode Workspace
-  if (museMode) {
+  if (museMode && path !== "/admin") {
     return (
       <MuseWorkspace
+        currentPath={path}
         products={products}
         cart={cart}
         user={user}
@@ -442,6 +479,9 @@ export function App() {
   const cartCount = cart.reduce((s, i) => s + i.quantity, 0);
 
   const renderPage = () => {
+    if (path === "/admin") {
+      return <AdminPage onNavigate={navigate} onInventoryOrOrderChanged={loadProducts} />;
+    }
     if (path === "/ranking") {
       return (
         <RankingPage
@@ -470,14 +510,23 @@ export function App() {
       );
     }
     if (path.startsWith("/products/")) {
-      const productId = path.replace("/products/", "").replace(/\/$/, "");
+      const slugOrId = decodeURIComponent(path.replace("/products/", "").replace(/\/$/, ""));
+      const matched = products.find((p) => p.slug === slugOrId || p.id === slugOrId);
+      const rankKey = matched ? matched.id : slugOrId;
       return (
         <ProductDetailPage
-          productId={productId}
+          productId={slugOrId}
+          allProducts={products}
           wishlistIds={wishlistIds}
           isAuthenticated={Boolean(user)}
-          overallRank={rankLookup.overall.get(productId)}
-          categoryRank={rankLookup.category.get(productId)}
+          firstCouponEligible={firstCouponEligible}
+          overallRank={rankLookup.overall.get(rankKey)}
+          categoryRank={rankLookup.category.get(rankKey)}
+          onSelectCategory={(cat) => {
+            setGlobalCategory(cat);
+            setGlobalQuery("");
+            navigate("/#collection");
+          }}
           onToggleWishlist={handleToggleWishlist}
           onNavigate={navigate}
           onAddToCart={handleAddToCart}
@@ -496,6 +545,7 @@ export function App() {
           onNavigate={navigate}
           onGoogleLogin={handleGoogleLogin}
           onLogout={handleLogout}
+          onRefreshAuth={refreshAuth}
           onSavedCheckoutChanged={setSavedCheckout}
           onToggleWishlist={handleToggleWishlist}
           onAddToCart={handleAddToCart}
@@ -505,10 +555,18 @@ export function App() {
     }
     if (path === "/company") return <CompanyPage onNavigate={navigate} />;
     if (path === "/support") return <SupportPage user={user} savedCheckout={savedCheckout} onNavigate={navigate} />;
-    if (path === "/orders") return <OrdersPage recentOrders={recentOrders} onNavigate={navigate} />;
+    if (path === "/orders") {
+      return (
+        <OrdersPage
+          recentOrders={recentOrders}
+          onNavigate={navigate}
+          onOrderUpdated={handleOrderUpdated}
+        />
+      );
+    }
     if (path.startsWith("/legal/")) {
       const rawSlug = path.replace("/legal/", "").replace(/\/$/, "");
-      const validSlugs: LegalSlug[] = ["tokushoho", "terms", "privacy", "returns", "shipping"];
+      const validSlugs: LegalSlug[] = ["tokushoho", "terms", "privacy", "returns", "shipping", "security"];
       const slug: LegalSlug = validSlugs.includes(rawSlug as LegalSlug)
         ? (rawSlug as LegalSlug)
         : "tokushoho";
@@ -523,6 +581,10 @@ export function App() {
         firstCouponEligible={firstCouponEligible}
         externalQuery={globalQuery}
         externalCategory={globalCategory}
+        onResetGlobalFilters={() => {
+          setGlobalQuery("");
+          setGlobalCategory("すべて");
+        }}
         onAcquireCoupon={handleAcquireCoupon}
         onToggleWishlist={handleToggleWishlist}
         onToggleMuseMode={handleToggleMuseMode}

@@ -7,9 +7,10 @@ import { ReceiptView } from "../components/ReceiptView";
 interface OrdersPageProps {
   recentOrders: OrderRecord[];
   onNavigate: (path: string) => void;
+  onOrderUpdated?: (order: OrderRecord) => void;
 }
 
-export function OrdersPage({ recentOrders, onNavigate }: OrdersPageProps) {
+export function OrdersPage({ recentOrders, onNavigate, onOrderUpdated }: OrdersPageProps) {
   const [orderNumber, setOrderNumber] = useState("");
   const [email, setEmail] = useState("");
   const [results, setResults] = useState<OrderRecord[]>(recentOrders);
@@ -38,6 +39,11 @@ export function OrdersPage({ recentOrders, onNavigate }: OrdersPageProps) {
     }
   };
 
+  const handleUpdated = (updated: OrderRecord) => {
+    setResults((prev) => prev.map((o) => (o.orderNumber === updated.orderNumber ? updated : o)));
+    onOrderUpdated?.(updated);
+  };
+
   return (
     <div className="container" style={{ paddingBottom: "4.5rem" }}>
       <nav className="breadcrumb no-print" aria-label="パンくずリスト">
@@ -46,15 +52,15 @@ export function OrdersPage({ recentOrders, onNavigate }: OrdersPageProps) {
         </button>
         <span aria-hidden="true">/</span>
         <span aria-current="page" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
-          ご注文照会・適格領収書発行
+          ご注文照会・配送追跡・キャンセル・返品申請
         </span>
       </nav>
 
       <header className="no-print" style={{ marginBottom: "2rem" }}>
-        <div className="eyebrow">ORDER LOOKUP &amp; QUALIFIED INVOICE</div>
-        <h1 className="section-title">ご注文状況の照会・領収書発行</h1>
-        <p style={{ maxWidth: "64ch", color: "var(--ink-secondary)", fontSize: "14px" }}>
-          ご注文番号またはご注文時のメールアドレスを入力いただくと、お支払いステータス・振込先口座・コンビニ払込番号の確認、およびインボイス制度対応の適格簡易請求書（領収書）の印刷が可能です。
+        <div className="eyebrow">ORDER LOOKUP, TRACKING, CANCEL &amp; RMA PORTAL</div>
+        <h1 className="section-title">ご注文照会・配送追跡・キャンセル・返品/保証申請</h1>
+        <p style={{ maxWidth: "68ch", color: "var(--ink-secondary)", fontSize: "14px" }}>
+          ご注文番号またはご注文時のメールアドレスを入力いただくと、配送進捗・ヤマト運輸追跡番号・公式メール履歴の確認、出荷前キャンセル、返品・交換・1年間保証（RMA）の申請、適格領収書の印刷が行えます。
         </p>
       </header>
 
@@ -62,11 +68,11 @@ export function OrdersPage({ recentOrders, onNavigate }: OrdersPageProps) {
         <div className="form-grid">
           <div className="field">
             <label htmlFor="lookup-order-num">ご注文番号</label>
-            <span id="lookup-order-hint" className="field-hint">例：MF-20261225-1234</span>
+            <span id="lookup-order-hint" className="field-hint">例：MF-20261226-1234</span>
             <input
               id="lookup-order-num"
               type="text"
-              placeholder="MF-20261225-XXXX"
+              placeholder="MF-20261226-XXXX"
               aria-describedby="lookup-order-hint"
               value={orderNumber}
               onChange={(e) => setOrderNumber(e.target.value)}
@@ -106,7 +112,13 @@ export function OrdersPage({ recentOrders, onNavigate }: OrdersPageProps) {
       {results.length > 0 ? (
         <div style={{ display: "flex", flexDirection: "column", gap: "2rem" }}>
           {results.map((order) => (
-            <ReceiptView key={order.orderNumber} order={order} showPrintButton />
+            <ReceiptView
+              key={order.orderNumber}
+              order={order}
+              showPrintButton
+              onOrderUpdated={handleUpdated}
+              onNavigate={onNavigate}
+            />
           ))}
         </div>
       ) : (

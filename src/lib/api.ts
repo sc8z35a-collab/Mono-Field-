@@ -171,7 +171,20 @@ export async function validateCoupon(
   return (await res.json()) as CouponResult;
 }
 
+export async function checkFirstOrderEligibility(email?: string): Promise<boolean> {
+  const qs = email?.trim() ? `?email=${encodeURIComponent(email.trim())}` : "";
+  try {
+    const res = await fetch(`/api/coupons/eligibility${qs}`, { credentials: "same-origin" });
+    if (!res.ok) return true;
+    const data = (await res.json()) as { firstCouponEligible?: boolean };
+    return data.firstCouponEligible !== false;
+  } catch {
+    return true;
+  }
+}
+
 export async function createOrder(payload: {
+  idempotencyKey?: string;
   items: Array<{ productId: string; variantCode: string; variantLabel: string; quantity: number }>;
   customer: {
     name: string;
@@ -203,7 +216,10 @@ export async function createOrder(payload: {
   const res = await fetch("/api/orders", {
     method: "POST",
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(payload.idempotencyKey ? { "Idempotency-Key": payload.idempotencyKey } : {}),
+    },
     body: JSON.stringify(payload),
   });
   const data = (await res.json()) as { order?: OrderRecord; error?: string };
@@ -217,12 +233,56 @@ export async function lookupOrders(params: { orderNumber?: string; email?: strin
   const qs = new URLSearchParams();
   if (params.orderNumber) qs.set("orderNumber", params.orderNumber);
   if (params.email) qs.set("email", params.email);
-  const res = await fetch(`/api/orders/lookup?${qs.toString()}`);
+  const res = await fetch(`/api/orders/lookup?${qs.toString()}`, { credentials: "same-origin" });
   const data = (await res.json()) as { orders?: OrderRecord[]; error?: string };
   if (!res.ok || !data.orders) {
     throw new Error(data.error || "該当するご注文が見つかりませんでした。");
   }
   return data.orders;
+}
+
+export async function cancelOrderApi(
+  orderNumber: string,
+  payload: { email?: string; reason?: string }
+): Promise<{ order: OrderRecord; message: string }> {
+  const res = await fetch(`/api/orders/${encodeURIComponent(orderNumber)}/cancel`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { order?: OrderRecord; message?: string; error?: string };
+  if (!res.ok || !data.order) {
+    throw new Error(data.error || "キャンセル処理に失敗しました。");
+  }
+  return { order: data.order, message: data.message || "キャンセルを完了しました。" };
+}
+
+export async function submitReturnRequestApi(
+  orderNumber: string,
+  payload: {
+    email?: string;
+    requestType: "defect_exchange" | "defect_refund" | "customer_return" | "warranty_1yr";
+    reasonCategory?: string;
+    reasonDetail: string;
+  }
+): Promise<{ rmaNumber: string; order: OrderRecord; message: string }> {
+  const res = await fetch(`/api/orders/${encodeURIComponent(orderNumber)}/returns`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    rmaNumber?: string;
+    order?: OrderRecord;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.order || !data.rmaNumber) {
+    throw new Error(data.error || "返品・保証申請の送信に失敗しました。");
+  }
+  return { rmaNumber: data.rmaNumber, order: data.order, message: data.message || "申請を受け付けました。" };
 }
 
 export async function submitInquiry(payload: {
