@@ -1257,12 +1257,13 @@ export function MuseWorkspace({
 
         {tab === "mcp" && (
           <section aria-label="MCPサーバー接続情報">
-            <h2>Mono FIELD 低トークン MCP サーバー v2.4.0</h2>
+            <h2>Mono FIELD 低トークン MCP サーバー v2.5.0（認証必須・スコープ分離）</h2>
             <pre className="muse-pre">
               {`Endpoint: https://mono-field.pages.dev/mcp (Streamable HTTP / JSON-RPC 2.0 / 2025-06-18)
+Auth: Mandatory Authorization: Bearer <token> (read / read,write scopes — issue at /account?tab=mcp)
 Discovery: https://mono-field.pages.dev/.well-known/mcp.json
 Agent Doc: https://mono-field.pages.dev/llms.txt
-Tools (10): catalog, product, rankings, reviews, coupon, order, orders_lookup, account, support, compliance
+Tools (10): catalog, product, rankings, reviews, coupon, order (paymentToken + idempotencyKey), orders_lookup, account, support, compliance
 Resources (3) + Templates (2): monofield://store/guide, monofield://company/profile, monofield://compliance/safety, monofield://products/{productId}, monofield://safety/{noticeId}
 Company: ${COMPANY.legalName} (${COMPANY.invoiceNumber}) | Support: ${COMPANY.contact.supportPhone}`}
             </pre>

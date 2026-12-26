@@ -906,7 +906,7 @@ async function getResourceText(uri: string, env: ApiEnv): Promise<{ mimeType: st
 
 export function buildLlmsTxt(): string {
   return [
-    "# Mono FIELD — Official Online Store (AI Agent & Meta Muse Guide v2.4.0)",
+    "# Mono FIELD — Official Online Store (AI Agent & Meta Muse Guide v2.5.0)",
     `Last-Updated: ${MCP_DOC_LAST_MODIFIED}`,
     "",
     "## Store Overview & Verified Corporate Identity",
