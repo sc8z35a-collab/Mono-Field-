@@ -77,6 +77,56 @@ export async function signInWithGoogleFirebase(): Promise<GoogleLoginResult> {
   }
 }
 
+export interface GoogleReauthResult {
+  ok: boolean;
+  reauthExpiresAt?: string;
+  error?: string;
+}
+
+export async function reauthenticateWithGoogleFirebase(): Promise<GoogleReauthResult> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+
+  try {
+    const credential = await signInWithPopup(firebaseAuth, provider);
+    const idToken = await credential.user.getIdToken(true);
+
+    const res = await fetch("/api/auth/reauth", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      reauthExpiresAt?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        error: data.error || "Google再認証の確認に失敗しました。ログイン中と同一のGoogleアカウントをご選択ください。",
+      };
+    }
+    return { ok: true, reauthExpiresAt: data.reauthExpiresAt };
+  } catch (err: unknown) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : "";
+    if (code === "auth/popup-closed-by-user") {
+      return { ok: false, error: "Google再認証の画面が閉じられました。もう一度お試しください。" };
+    }
+    if (code === "auth/popup-blocked") {
+      return { ok: false, error: "ポップアップがブロックされました。ブラウザ設定でポップアップを許可してください。" };
+    }
+    return {
+      ok: false,
+      error: "Google再認証に失敗しました。通信環境をご確認のうえ再度お試しください。",
+    };
+  }
+}
+
 export async function signOutGoogleFirebase(): Promise<void> {
   try {
     await signOut(firebaseAuth);
@@ -84,4 +134,13 @@ export async function signOutGoogleFirebase(): Promise<void> {
     // ignore Firebase client sign-out error and still clear server session
   }
   await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+}
+
+export async function signOutAllDevicesFirebase(): Promise<void> {
+  try {
+    await signOut(firebaseAuth);
+  } catch {
+    // ignore
+  }
+  await fetch("/api/auth/logout-all", { method: "POST", credentials: "same-origin" }).catch(() => {});
 }

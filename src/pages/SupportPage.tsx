@@ -147,16 +147,18 @@ export function SupportPage({ user, savedCheckout, onNavigate }: SupportPageProp
     }
   }, []);
 
-  // Prefill contact details ONLY for signed-in Google accounts (never for guests)
+  // Only prefill from unlocked (re-authenticated) savedCheckout; never leak locked/masked PII or retain after logout
   useEffect(() => {
-    if (!user) return;
-    if (savedCheckout) {
+    if (!user) {
+      setName("");
+      setEmail("");
+      setPhone("");
+      return;
+    }
+    if (savedCheckout && !savedCheckout.locked) {
       if (!name && savedCheckout.customerName) setName(savedCheckout.customerName);
       if (!email && savedCheckout.customerEmail) setEmail(savedCheckout.customerEmail);
       if (!phone && savedCheckout.customerPhone) setPhone(savedCheckout.customerPhone);
-    } else {
-      if (!name && user.name) setName(user.name);
-      if (!email && user.email) setEmail(user.email);
     }
   }, [savedCheckout, user]);
 

@@ -23,6 +23,8 @@ const EMAIL_TYPE_LABELS: Record<OrderEmailType, string> = {
   shipment_dispatched: "発送完了・お荷物追跡番号のご案内",
   order_cancelled: "キャンセル・返金手続き完了のお知らせ",
   rma_status_update: "返品・交換・保証申請（RMA）のご案内",
+  refund_completed: "ご返金手続き完了のお知らせ",
+  chargeback_notice: "決済異議申立（チャージバック）対応のご案内",
 };
 
 const STEPPER_STAGES = [

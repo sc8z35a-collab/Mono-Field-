@@ -1,13 +1,12 @@
-// Mono FIELD — Spec-Compliant Ultra-Low-Token Remote MCP Server v2.4.0 (Streamable HTTP / JSON-RPC 2.0)
+// Mono FIELD — Spec-Compliant Authenticated Remote MCP Server v2.5.0 (Streamable HTTP / JSON-RPC 2.0)
 // Features:
+//   - Mandatory Authentication on all POST / DELETE /mcp requests (Bearer token or same-origin Google session)
+//   - Explicit Read vs Read+Write Scope Separation (`read` vs `read,write`, write tokens require step-up re-auth)
 //   - Strict JSON-RPC 2.0 (batch arrays, notification 202, version/param/type/unknown-key validation)
 //   - D1-persisted MCP session lifecycle (initialize -> Mcp-Session-Id -> DELETE termination)
-//   - Streamable HTTP GET/HEAD (ETag + Last-Modified + 304 + Cache-Control OR text/event-stream SSE)
-//   - Restricted same-origin browser CORS (non-browser CLI/Agent clients without Origin pass cleanly)
-//   - Direct lean D1 queries + explicit Content-Length on every response (no chunked truncation)
-//   - 10 bilingual annotated tools with outputSchema + structuredContent + rich retryable/nextStep errors
-//   - 3 static resources + 2 resource templates + subscribe/unsubscribe + logging/setLevel + completion/complete + 3 prompts
-//   - Strict PII protection: orders_lookup requires orderNumber+email or Bearer token; account requires Bearer token/session
+//   - Explicit Content-Length + requestId + deterministic committed/idempotentReplay verification (zero truncated responses)
+//   - Tokenized card payments (`paymentToken`) + `idempotencyKey` lookup for post-disconnect commit verification
+//   - 10 bilingual annotated tools, 3 static resources + 2 templates, logging/setLevel, completion/complete, 3 prompts
 
 import { FAQ_CATEGORIES } from "../src/data/companyAndLegal";
 import type { ApiEnv } from "./api";
@@ -18,6 +17,7 @@ import {
   getJstNow,
   getRestrictedCorsHeaders,
   isAllowedBrowserOrigin,
+  writeAuditLog,
 } from "./security";
 import {
   VALID_BOARD_CATEGORIES,
@@ -44,7 +44,7 @@ export const MCP_DOC_LAST_MODIFIED = "Sat, 26 Dec 2026 00:00:00 GMT";
 const SERVER_INFO = {
   name: "mono-field-mcp",
   title: "Mono FIELD Official Online Store MCP",
-  version: "2.4.0",
+  version: "2.5.0",
 };
 
 const PREFECTURES_ENUM = Array.from(VALID_PREFECTURES);
@@ -358,6 +358,7 @@ export const MCP_TOOLS = [
           required: ["method"],
           properties: {
             method: { type: "string", enum: ["credit_card", "paypay", "bank_transfer", "konbini"] },
+            paymentToken: { type: "string", maxLength: 120, description: "Preferred: tokenized card token from /api/payments/tokenize (tok_mf_... or pm_mf_...)" },
             cardNumber: { type: "string", maxLength: 24 },
             cardName: { type: "string", maxLength: 60 },
             cardExp: { type: "string", pattern: "^(0[1-9]|1[0-2])/[0-9]{2}$" },
@@ -373,7 +374,10 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         ok: { type: "boolean" },
+        committed: { type: "boolean" },
+        requestId: { type: "string" },
         idempotentReplay: { type: "boolean" },
+        idempotencyKey: { type: "string" },
         orderNumber: { type: "string" },
         status: { type: "string" },
         subtotal: { type: "integer" },
@@ -395,7 +399,7 @@ export const MCP_TOOLS = [
     name: "orders_lookup",
     title: "Order Lookup, Cancel & RMA / 注文照会・発送前キャンセル・返品保証申請",
     description:
-      "Look up orders (requires BOTH orderNumber & email, or rmaNumber & email, or Authorization: Bearer token), cancel pre-shipment orders (before 14:00 business-day cutoff), or submit an RMA return/warranty request (requestType required, shipped/delivered orders only). Example: {action:'lookup', orderNumber:'MF-20261226-A1B2C3', email:'user@example.com'}",
+      "Look up orders (by orderNumber, rmaNumber, or idempotencyKey for post-disconnect commit verification; requires read scope), cancel pre-shipment orders (write scope, before 14:00 cutoff), or submit an RMA return/warranty request (write scope, requestType required, shipped/delivered orders only).",
     annotations: {
       title: "Order Lookup, Cancel & RMA",
       readOnlyHint: false,
@@ -409,7 +413,8 @@ export const MCP_TOOLS = [
       properties: {
         action: { type: "string", enum: ["lookup", "cancel", "return_request"], default: "lookup" },
         orderNumber: { type: "string", maxLength: 40 },
-        rmaNumber: { type: "string", maxLength: 40, description: "Optional RMA number lookup (with email or auth)" },
+        rmaNumber: { type: "string", maxLength: 40, description: "Optional RMA number lookup" },
+        idempotencyKey: { type: "string", maxLength: 120, description: "Verify whether an interrupted order write committed" },
         email: { type: "string", format: "email", maxLength: 120 },
         includeEmails: { type: "boolean", default: false, description: "Include compact email metadata + truncated plain-text preview" },
         limit: { type: "integer", default: 5, minimum: 1, maximum: 10 },
@@ -920,22 +925,22 @@ export function buildLlmsTxt(): string {
     "- Endpoint: https://mono-field.pages.dev/mcp (Streamable HTTP, JSON-RPC 2.0, protocols: 2025-06-18, 2025-03-26, 2024-11-05)",
     "- Discovery JSON: https://mono-field.pages.dev/.well-known/mcp.json",
     "- Muse Mode Web UI: https://mono-field.pages.dev/?muse=1",
-    "- Session Lifecycle: 1) POST initialize -> save `Mcp-Session-Id` header. 2) Pass `Mcp-Session-Id` on all requests. 3) DELETE /mcp with `Mcp-Session-Id` to close.",
-    "- Authentication for `account` & personal order list: Sign in with Google at https://mono-field.pages.dev/account -> generate a personal MCP Bearer token -> pass `Authorization: Bearer <token>`. (`X-User-Email` alone is rejected for privacy protection.)",
-    "- Idempotency & Rate Limits: Pass `idempotencyKey` on `order` (auto-dedup fallback 5m bucket); write/lookup endpoints enforce sliding-window rate limits (HTTP 429 / RATE_LIMITED, retryable:true).",
-    "- Error Format: Structured JSON `{ ok: false, error: { code, message, field?, retryable, nextStep?, allowedValues? } }` with `structuredContent` on every `tools/call`.",
+    "- Mandatory Authentication & Scope Separation: ALL POST/DELETE /mcp requests require `Authorization: Bearer <token>` (issued at https://mono-field.pages.dev/account?tab=mcp) or an authenticated same-origin Google session cookie. Tokens support `read` (read-only) vs `read,write` (read + order/cancel/RMA/review/account mutations; issuing write tokens requires Google step-up re-authentication).",
+    "- Session Lifecycle: 1) POST initialize (with Bearer token) -> save `Mcp-Session-Id` header. 2) Pass `Mcp-Session-Id` + `Authorization: Bearer <token>` on all calls. 3) DELETE /mcp to close.",
+    "- Deterministic Commit Verification: Pass `idempotencyKey` on `order`. If a network interruption occurs, call `orders_lookup(action='lookup', idempotencyKey='...')` to deterministically verify `committed: true|false` without risking duplicate orders.",
+    "- Error Format: Structured JSON `{ ok: false, committed: false, requestId, error: { code, message, field?, retryable, nextStep?, allowedValues? } }` with `structuredContent` on every `tools/call`.",
     "",
-    "## Available MCP Tools (10 tools)",
-    "- catalog(q?, category?, brand?, sort='recommended', limit=10 [1..45], offset=0, cursor?, fmt='tsv'|'json'): Search/filter/sort 45 items. TSV columns: id|sku|brand|name|cat|price|points|rating|revs|stock|stockStatus|sales|releaseDate",
-    "- product(id, includeReviews?, reviewLimit=5 [0..25]): Full product specs, per-variant price/stock, shipping estimate, related items, optional reviews.",
-    "- rankings(category?, period='30d'|'90d'|'all'|'revenue'|'velocity', limit=10 [1..45], offset=0, fmt='tsv'|'json'): Live rankings. TSV columns: rank|delta|slug|sku|brand|name|cat|price|rating|revs|stock|sales|sharePct",
-    "- reviews(action='list'|'post'|'helpful', productId?, star?, sort?, limit=10 [1..50], offset=0, reviewId?, ...): List/post/toggle-helpful reviews.",
-    "- coupon(code, subtotal [1..10000000], email?): Validate coupon (returns valid:false with isError:false for rule rejections + bestAlternative).",
-    "- order(idempotencyKey?, items[], customer{}, delivery?, couponCode?, pointsToUse?, saveProfile?, payment{}): Place validated idempotent order (qty 1-5 per product).",
-    "- orders_lookup(action='lookup'|'cancel'|'return_request', orderNumber?, rmaNumber?, email?, includeEmails=false, limit=5, cursor?, requestType?, reasonDetail?, items?): 2-factor (orderNumber+email) or Bearer token.",
-    "- account(action='overview'|'wishlist_list'|'wishlist_toggle'|'history_list'|'history_add'|'history_clear'|'saved_get'|'saved_save'|'saved_delete'|'preferences_update', ...): Bearer/session auth strictly required.",
-    "- support(action='info'|'faq_search'|'inquiry'|'newsletter'|'newsletter_unsubscribe', topic?, q?, ...): Topics: company, tokushoho, shipping, returns, warranty, points, payment, hours, privacy, security, accessibility, faq, all.",
-    "- compliance(action='safety_list'|'safety_detail'|'safety_report'|'board_list'|'board_thread'|'board_post'|'board_reply'|'board_upvote'|'board_report', ...): Safety notices + public board.",
+    "## Available MCP Tools (10 tools — Read vs Write Scopes)",
+    "- [read] catalog(q?, category?, brand?, sort='recommended', limit=10 [1..45], offset=0, cursor?, fmt='tsv'|'json'): Search/filter/sort 45 items.",
+    "- [read] product(id, includeReviews?, reviewLimit=5 [0..25]): Full product specs, per-variant price/stock, shipping estimate, related items.",
+    "- [read] rankings(category?, period='30d'|'90d'|'all'|'revenue'|'velocity', limit=10 [1..45], offset=0, fmt='tsv'|'json'): Live rankings.",
+    "- [read/write] reviews(action='list'[read]|'post'[write]|'helpful'[write], ...): List/post/toggle-helpful reviews.",
+    "- [read] coupon(code, subtotal [1..10000000], email?): Validate coupon.",
+    "- [write] order(idempotencyKey?, items[], customer{}, delivery?, couponCode?, pointsToUse?, saveProfile?, payment{method, paymentToken?, ...}): Place validated idempotent tokenized order.",
+    "- [read/write] orders_lookup(action='lookup'[read]|'cancel'[write]|'return_request'[write], orderNumber?, rmaNumber?, idempotencyKey?, ...): Order lookup/commit check, pre-shipment cancel, or RMA.",
+    "- [read/write] account(action='overview'|'wishlist_list'|'history_list'|'saved_get'[read], 'wishlist_toggle'|'history_add'|'history_clear'|'saved_save'|'saved_delete'|'preferences_update'[write]): Account management (saved PII edits require step-up re-auth).",
+    "- [read/write] support(action='info'|'faq_search'[read], 'inquiry'|'newsletter'|'newsletter_unsubscribe'[write]): Policies, FAQ search, inquiries, newsletter.",
+    "- [read/write] compliance(action='safety_list'|'safety_detail'|'board_list'|'board_thread'[read], 'safety_report'|'board_post'|'board_reply'|'board_upvote'|'board_report'[write]): Safety notices + board.",
     "",
     "## Resources, Templates, Prompts & Capabilities",
     "- Capabilities: tools, resources (subscribe:true), prompts, logging (logging/setLevel), completions (completion/complete).",
@@ -944,7 +949,7 @@ export function buildLlmsTxt(): string {
     ...MCP_PROMPTS.map((p) => `- Prompt ${p.name}: ${p.description}`),
     "",
     "## Changelog",
-    "- v2.4.0 (2026-12-26): Added annotations/outputSchema/structuredContent, resource templates, logging/setLevel, completion/complete, faq_search, safety_detail, rankings periods/offset/json, pointsToUse/saveProfile on order, unified T5011001154829 & MUFG branch 470 & 14:00 cutoff.",
+    "- v2.5.0 (2026-12-26): Enforced mandatory Bearer/session authentication on all POST/DELETE /mcp calls, separated `read` vs `read,write` scopes with INSUFFICIENT_SCOPE errors, added `paymentToken` checkout and `idempotencyKey` deterministic commit verification, and added `requestId` + `committed` outcome flags.",
   ].join("\n");
 }
 
@@ -956,7 +961,7 @@ export function buildWellKnownMcp(): Record<string, unknown> {
     version: SERVER_INFO.version,
     updated_at: MCP_DOC_LAST_MODIFIED,
     description:
-      "Spec-compliant low-token Streamable HTTP MCP v2.4.0 server covering Mono FIELD's 45-product catalog, sales rankings, reviews, coupons, idempotent orders with point redemption, 2-factor lookup/cancel/RMA, Bearer-authenticated account management, FAQ/legal support, and compliance.",
+      "Authenticated Streamable HTTP MCP v2.5.0 server with mandatory Bearer/session auth, explicit read/write scope separation, tokenized payments, deterministic idempotencyKey commit verification, and 10 bilingual tools.",
     protocol_versions: [...SUPPORTED_PROTOCOL_VERSIONS],
     transport: "streamable_http",
     url: "https://mono-field.pages.dev/mcp",
@@ -969,12 +974,14 @@ export function buildWellKnownMcp(): Record<string, unknown> {
       completions: {},
     },
     auth: {
-      public_tools: ["catalog", "product", "rankings", "reviews", "coupon", "order", "support", "compliance"],
-      verified_pair_or_bearer: ["orders_lookup"],
-      bearer_or_session_required: ["account"],
+      required_for_all_post_and_delete: true,
       header: "Authorization: Bearer <token>",
-      token_issuance_url: "https://mono-field.pages.dev/account",
-      note: "X-User-Email header alone is never accepted for private account data.",
+      scopes: {
+        read: "Catalog, product details, rankings, coupon check, review list, order lookup, account overview/wishlist/history, support info/FAQ, safety/board reads.",
+        write: "Order creation, cancel/RMA, review/board posting & votes, inquiry/newsletter, wishlist/history/profile mutations (issuing write tokens requires Google step-up re-auth).",
+      },
+      token_issuance_url: "https://mono-field.pages.dev/account?tab=mcp",
+      note: "Unauthenticated POST /mcp requests return HTTP 401 with WWW-Authenticate: Bearer. X-User-Email header alone is never accepted.",
     },
     store: {
       operator: "株式会社Mono FIELD",
@@ -1015,6 +1022,7 @@ type ToolErrorCode =
   | "INVALID_ARGUMENT"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
+  | "INSUFFICIENT_SCOPE"
   | "NOT_FOUND"
   | "CONFLICT"
   | "RATE_LIMITED"
@@ -1026,6 +1034,12 @@ interface ToolExecResult {
   isError?: boolean;
 }
 
+function makeRequestId(): string {
+  const b = new Uint8Array(6);
+  crypto.getRandomValues(b);
+  return `req_${Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")}`;
+}
+
 function mcpErr(
   code: ToolErrorCode,
   message: string,
@@ -1034,6 +1048,7 @@ function mcpErr(
     | {
         field?: string;
         retryable?: boolean;
+        committed?: boolean;
         nextStep?: string;
         allowedValues?: readonly string[];
         invalidValue?: unknown;
@@ -1042,8 +1057,11 @@ function mcpErr(
 ): ToolExecResult {
   const opts = typeof fieldOrOpts === "string" ? { field: fieldOrOpts } : fieldOrOpts || {};
   const retryable = opts.retryable ?? (code === "RATE_LIMITED" || code === "INTERNAL_ERROR");
+  const requestId = makeRequestId();
   const payload: Record<string, unknown> = {
     ok: false,
+    committed: opts.committed ?? false,
+    requestId,
     error: {
       code,
       message,
@@ -1063,9 +1081,13 @@ function mcpErr(
 }
 
 function mcpJsonOk(payload: Record<string, unknown>, isError = false): ToolExecResult {
+  const enriched: Record<string, unknown> = {
+    requestId: payload.requestId || makeRequestId(),
+    ...payload,
+  };
   return {
-    text: JSON.stringify(payload),
-    structured: payload,
+    text: JSON.stringify(enriched),
+    structured: enriched,
     isError,
   };
 }
@@ -1234,29 +1256,78 @@ async function sha256Hex(input: string): Promise<string> {
     .join("");
 }
 
+interface McpAuthPrincipal {
+  id: string;
+  email: string;
+  name: string;
+  points: number;
+  scopes: string[];
+  authMethod: "bearer" | "session";
+}
+
+function getRequiredMcpScope(toolName: string, args: Record<string, unknown>): "read" | "write" {
+  if (toolName === "order") return "write";
+  const action = typeof args.action === "string" ? args.action.trim() : "";
+  if (toolName === "reviews") return action === "post" || action === "helpful" ? "write" : "read";
+  if (toolName === "orders_lookup") return action === "cancel" || action === "return_request" ? "write" : "read";
+  if (toolName === "account") {
+    return ["wishlist_toggle", "history_add", "history_clear", "saved_save", "saved_delete", "preferences_update"].includes(action)
+      ? "write"
+      : "read";
+  }
+  if (toolName === "support") {
+    return ["inquiry", "newsletter", "newsletter_unsubscribe"].includes(action) ? "write" : "read";
+  }
+  if (toolName === "compliance") {
+    return ["safety_report", "board_post", "board_reply", "board_upvote", "board_report"].includes(action) ? "write" : "read";
+  }
+  return "read";
+}
+
 async function authenticateMcpUser(
   request: Request,
   env: ApiEnv
-): Promise<{ id: string; email: string; name: string; points: number } | null> {
+): Promise<McpAuthPrincipal | null> {
   const authHeader = request.headers.get("Authorization") || "";
   if (authHeader.toLowerCase().startsWith("bearer ")) {
     const rawToken = authHeader.slice(7).trim();
     if (rawToken) {
       const tokenHash = await sha256Hex(rawToken);
       const row = await env.DB.prepare(`
-        SELECT u.id, u.email, u.name, u.points
+        SELECT u.id, u.email, u.name, u.points, t.scopes, t.expires_at, t.revoked_at
         FROM mcp_api_tokens t
         INNER JOIN users u ON u.id = t.user_id
         WHERE t.token_hash = ? AND u.deleted_at IS NULL
       `)
         .bind(tokenHash)
-        .first<{ id: string; email: string; name: string; points: number }>();
+        .first<{
+          id: string;
+          email: string;
+          name: string;
+          points: number;
+          scopes?: string | null;
+          expires_at?: string | null;
+          revoked_at?: string | null;
+        }>();
       if (row) {
+        if (row.revoked_at) return null;
+        if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) return null;
         await env.DB.prepare("UPDATE mcp_api_tokens SET last_used_at = ? WHERE token_hash = ?")
           .bind(getJstNow().isoTimestamp, tokenHash)
           .run()
           .catch(() => {});
-        return row;
+        const scopes = (row.scopes || "read")
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        return {
+          id: row.id,
+          email: row.email,
+          name: row.name,
+          points: row.points,
+          scopes: scopes.length > 0 ? scopes : ["read"],
+          authMethod: "bearer",
+        };
       }
     }
     return null;
@@ -1271,11 +1342,13 @@ async function authenticateMcpUser(
       SELECT u.id, u.email, u.name, u.points
       FROM sessions s
       INNER JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = ? AND s.expires_at > ? AND u.deleted_at IS NULL
+      WHERE s.token_hash = ? AND s.expires_at > ? AND s.revoked_at IS NULL AND u.deleted_at IS NULL
     `)
       .bind(tokenHash, Date.now())
       .first<{ id: string; email: string; name: string; points: number }>();
-    if (row) return row;
+    if (row) {
+      return { ...row, scopes: ["read", "write"], authMethod: "session" };
+    }
   }
 
   return null;
@@ -1300,6 +1373,10 @@ async function internalApi(
   if (auth) headers["Authorization"] = auth;
   const mcpSid = request.headers.get("Mcp-Session-Id");
   if (mcpSid) headers["X-Mcp-Session-Id"] = mcpSid;
+  const testMode = request.headers.get("X-MF-Test-Mode");
+  if (testMode) headers["X-MF-Test-Mode"] = testMode;
+  const testSecret = request.headers.get("X-MF-Test-Secret");
+  if (testSecret) headers["X-MF-Test-Secret"] = testSecret;
   if (body !== undefined) headers["Content-Type"] = "application/json";
 
   const req = new Request(`${origin}${path}`, {
@@ -1355,7 +1432,7 @@ async function fetchLeanCatalog(db: D1Database): Promise<LeanProductRow[]> {
         COUNT(r.id) AS review_count,
         COALESCE(AVG(r.rating), 0) AS avg_rating
       FROM products p
-      LEFT JOIN reviews r ON r.product_id = p.id
+      LEFT JOIN reviews r ON r.product_id = p.id AND COALESCE(r.is_test, 0) = 0
       GROUP BY p.id
       ORDER BY p.sort_order ASC
     `)
@@ -1379,8 +1456,32 @@ async function executeMcpTool(
   args: Record<string, unknown>,
   env: ApiEnv,
   request: Request,
-  sessionId: string
+  sessionId: string,
+  principal: McpAuthPrincipal
 ): Promise<ToolExecResult> {
+  // Enforce explicit read vs write scope separation BEFORE executing any tool!
+  const requiredScope = getRequiredMcpScope(name, args);
+  if (!principal.scopes.includes(requiredScope)) {
+    await writeAuditLog(env.DB, {
+      actor: principal.id,
+      actorType: "mcp",
+      action: "mcp.scope_denied",
+      resourceType: "mcp_tool",
+      resourceId: name,
+      ipAddress: getClientIp(request),
+      detail: { requiredScope, grantedScopes: principal.scopes, action: typeof args.action === "string" ? args.action : null },
+    });
+    return mcpErr(
+      "INSUFFICIENT_SCOPE",
+      `このツール操作（${name}${typeof args.action === "string" ? `.${args.action}` : ""}）には '${requiredScope}' スコープが必要です（現在のトークン権限: ${principal.scopes.join(", ")}）。`,
+      {
+        committed: false,
+        retryable: false,
+        nextStep: "マイページ（https://mono-field.pages.dev/account?tab=mcp）でGoogle再認証のうえ、'read,write' スコープのMCPトークンを発行してください。",
+      }
+    );
+  }
+
   // 1. catalog
   if (name === "catalog") {
     const keyCheck = checkAllowedKeys(args, new Set(["q", "category", "brand", "sort", "limit", "offset", "cursor", "fmt"]));
@@ -1575,7 +1676,7 @@ async function executeMcpTool(
     const row = await env.DB.prepare(`
       SELECT p.*, COUNT(r.id) AS review_count, COALESCE(AVG(r.rating), 0) AS avg_rating
       FROM products p
-      LEFT JOIN reviews r ON r.product_id = p.id
+      LEFT JOIN reviews r ON r.product_id = p.id AND COALESCE(r.is_test, 0) = 0
       WHERE LOWER(p.id) = ? OR LOWER(p.slug) = ? OR LOWER(p.sku) = ?
       GROUP BY p.id
     `)
@@ -1602,7 +1703,7 @@ async function executeMcpTool(
     const included = JSON.parse(String(row.included_json || "[]")) as string[];
 
     const [distRows, relRows] = await Promise.all([
-      env.DB.prepare("SELECT rating, COUNT(*) as cnt FROM reviews WHERE product_id = ? GROUP BY rating")
+      env.DB.prepare("SELECT rating, COUNT(*) as cnt FROM reviews WHERE product_id = ? AND COALESCE(is_test, 0) = 0 GROUP BY rating")
         .bind(String(row.id))
         .all<{ rating: number; cnt: number }>(),
       env.DB.prepare(`
@@ -1667,7 +1768,7 @@ async function executeMcpTool(
     if (shouldIncludeReviews) {
       const revs = await env.DB.prepare(`
         SELECT id, created_at, rating, author_name, author_meta, variant_purchased, title, body, helpful_count, verified_purchase
-        FROM reviews WHERE product_id = ? ORDER BY created_at DESC, id DESC LIMIT ?
+        FROM reviews WHERE product_id = ? AND COALESCE(is_test, 0) = 0 ORDER BY created_at DESC, id DESC LIMIT ?
       `)
         .bind(String(row.id), revLimRes.value)
         .all<{
@@ -1924,7 +2025,7 @@ async function executeMcpTool(
 
     const allRevs = await env.DB.prepare(
       `SELECT id, created_at, rating, author_name, author_meta, variant_purchased, helpful_count, verified_purchase, title, body
-       FROM reviews WHERE product_id = ? ${starRes.value ? "AND rating = ?" : ""}
+       FROM reviews WHERE product_id = ? AND COALESCE(is_test, 0) = 0 ${starRes.value ? "AND rating = ?" : ""}
        ORDER BY ${orderBy}`
     )
       .bind(...(starRes.value ? [prod.id, starRes.value] : [prod.id]))
@@ -2059,7 +2160,7 @@ async function executeMcpTool(
 
     const payCheck = checkAllowedKeys(
       args.payment,
-      new Set(["method", "cardNumber", "cardName", "cardExp", "cardCsc", "installments", "paypayPhone", "konbiniStore"]),
+      new Set(["method", "paymentToken", "cardNumber", "cardName", "cardExp", "cardCsc", "installments", "paypayPhone", "konbiniStore"]),
       "payment"
     );
     if (!payCheck.ok) return payCheck.err;
@@ -2141,18 +2242,30 @@ async function executeMcpTool(
     );
 
     if (status >= 400 || !data.order) {
-      return mcpErr(mapHttpStatusToCode(status), String(data.error || "ご注文の作成に失敗しました。"));
+      return mcpErr(mapHttpStatusToCode(status), String(data.error || "ご注文の作成に失敗しました。"), {
+        committed: false,
+        retryable: status >= 500 || status === 429,
+        nextStep:
+          status === 409
+            ? "同一の idempotencyKey で異なる注文内容が送信されました。orders_lookup(idempotencyKey) で確定状況を確認するか、新しい idempotencyKey で再実行してください。"
+            : status >= 500
+              ? `通信エラー等で成否が不明な場合は orders_lookup(idempotencyKey: "${effectiveIdempotencyKey}") で確定有無を確認してください。`
+              : undefined,
+      });
     }
 
     const o = data.order as Record<string, unknown>;
     const emails = (o.emails as Array<{ emailType: string; toAddress: string; subject: string; deliveryStatus: string }>) || [];
+    const paymentStatus = String(o.paymentStatus || "captured");
     return mcpJsonOk({
       ok: true,
+      committed: true,
       idempotentReplay: Boolean(data.idempotentReplay),
       idempotencyKey: effectiveIdempotencyKey,
       orderNumber: o.orderNumber,
       status: o.status,
       statusLabel: o.statusLabel,
+      paymentStatus,
       currency: "JPY",
       subtotal: o.subtotal,
       discount: o.discount,
@@ -2163,7 +2276,7 @@ async function executeMcpTool(
       taxIncluded: o.taxIncluded,
       total: o.total,
       pointsEarned: o.pointsEarned,
-      pointsStatus: o.status === "awaiting_payment" ? "pending_payment" : "confirmed_on_shipment",
+      pointsStatus: paymentStatus === "captured" ? "confirmed" : "pending_payment",
       estimatedShipDate: o.estimatedShipDate || null,
       estimatedDeliveryRange: o.estimatedDeliveryRange || null,
       cancelDeadline: o.cancelDeadline || null,
@@ -2186,6 +2299,7 @@ async function executeMcpTool(
         "action",
         "orderNumber",
         "rmaNumber",
+        "idempotencyKey",
         "email",
         "includeEmails",
         "limit",
@@ -2207,6 +2321,8 @@ async function executeMcpTool(
     if (!orderNoRes.ok) return orderNoRes.err;
     const rmaNoRes = parseStrictString(args.rmaNumber, "rmaNumber", { maxLength: 40 });
     if (!rmaNoRes.ok) return rmaNoRes.err;
+    const idemRes = parseStrictString(args.idempotencyKey, "idempotencyKey", { maxLength: 120 });
+    if (!idemRes.ok) return idemRes.err;
     const emailRes = parseStrictString(args.email, "email", { maxLength: 120 });
     if (!emailRes.ok) return emailRes.err;
     const incEmailsRes = parseStrictBool(args.includeEmails, "includeEmails", false);
@@ -2216,16 +2332,10 @@ async function executeMcpTool(
     const cursorRes = parseCursor(args.cursor);
     if (!cursorRes.ok) return cursorRes.err;
 
-    const authedUser = await authenticateMcpUser(request, env);
+    const authedUser = principal;
 
     if (actionRes.value === "cancel") {
       if (!orderNoRes.value) return mcpErr("INVALID_ARGUMENT", "orderNumber は必須です。", { field: "orderNumber" });
-      if (!authedUser && !emailRes.value) {
-        return mcpErr("UNAUTHORIZED", "ご本人確認のため email の指定または Authorization: Bearer トークンが必要です。", {
-          field: "email",
-          nextStep: "注文時のメールアドレスを email に指定してください。",
-        });
-      }
       const reasonRes = parseStrictString(args.reason, "reason", { maxLength: 200 });
       if (!reasonRes.ok) return reasonRes.err;
       const { status, data } = await internalApi(
@@ -2233,13 +2343,18 @@ async function executeMcpTool(
         request,
         "POST",
         `/api/orders/${encodeURIComponent(orderNoRes.value.toUpperCase())}/cancel`,
-        { email: emailRes.value || authedUser?.email, reason: reasonRes.value }
+        { email: emailRes.value || authedUser.email, reason: reasonRes.value }
       );
-      if (status >= 400) return mcpErr(mapHttpStatusToCode(status), String(data.error || "キャンセルに失敗しました。"));
+      if (status >= 400) {
+        return mcpErr(mapHttpStatusToCode(status), String(data.error || "キャンセルに失敗しました。"), {
+          committed: false,
+        });
+      }
       const o = (data.order || {}) as Record<string, unknown>;
       // Return compact summary (<= 1.5KB, NEVER dump full HTML email templates!)
       return mcpJsonOk({
         ok: true,
+        committed: true,
         cancelled: true,
         orderNumber: o.orderNumber || orderNoRes.value.toUpperCase(),
         status: o.status || "cancelled",
@@ -2253,12 +2368,6 @@ async function executeMcpTool(
 
     if (actionRes.value === "return_request") {
       if (!orderNoRes.value) return mcpErr("INVALID_ARGUMENT", "orderNumber は必須です。", { field: "orderNumber" });
-      if (!authedUser && !emailRes.value) {
-        return mcpErr("UNAUTHORIZED", "ご本人確認のため email の指定または Authorization: Bearer トークンが必要です。", {
-          field: "email",
-          nextStep: "注文時のメールアドレスを email に指定してください。",
-        });
-      }
       // Strictly REQUIRED requestType — never silently default!
       const reqTypeRes = parseStrictString(args.requestType, "requestType", {
         required: true,
@@ -2293,16 +2402,21 @@ async function executeMcpTool(
         "POST",
         `/api/orders/${encodeURIComponent(orderNoRes.value.toUpperCase())}/returns`,
         {
-          email: emailRes.value || authedUser?.email,
+          email: emailRes.value || authedUser.email,
           requestType: reqTypeRes.value,
           reasonDetail: detailRes.value,
           ...(returnItems ? { items: returnItems } : {}),
         }
       );
-      if (status >= 400) return mcpErr(mapHttpStatusToCode(status), String(data.error || "返品申請に失敗しました。"));
+      if (status >= 400) {
+        return mcpErr(mapHttpStatusToCode(status), String(data.error || "返品申請に失敗しました。"), {
+          committed: false,
+        });
+      }
       // Compact <= 1.5KB response (no full HTML email dump)
       return mcpJsonOk({
         ok: true,
+        committed: true,
         rmaNumber: data.rmaNumber,
         orderNumber: orderNoRes.value.toUpperCase(),
         requestType: reqTypeRes.value,
@@ -2313,18 +2427,10 @@ async function executeMcpTool(
       });
     }
 
-    // lookup: require (orderNumber OR rmaNumber) + email if unauthenticated!
-    if (!authedUser && ((!orderNoRes.value && !rmaNoRes.value) || !emailRes.value)) {
-      return mcpErr(
-        "UNAUTHORIZED",
-        "個人情報保護のため、未認証での注文照会は（orderNumber または rmaNumber）と email の両方が必要です（一覧照会は Authorization: Bearer トークン認証が必要です）。",
-        { nextStep: "orderNumber と email を両方指定するか、/account で発行した Bearer トークンを付与してください。" }
-      );
-    }
-
     const qs = new URLSearchParams();
     if (orderNoRes.value) qs.set("orderNumber", orderNoRes.value.toUpperCase());
     if (rmaNoRes.value) qs.set("rmaNumber", rmaNoRes.value.toUpperCase());
+    if (idemRes.value) qs.set("idempotencyKey", idemRes.value);
     if (emailRes.value) qs.set("email", emailRes.value.toLowerCase());
     qs.set("limit", String(limitRes.value));
     qs.set("offset", String(cursorRes.offset ?? 0));
@@ -2339,6 +2445,9 @@ async function executeMcpTool(
 
     return mcpJsonOk({
       ok: true,
+      ...(idemRes.value
+        ? { idempotencyKey: idemRes.value, committed: Boolean(data.committed ?? orders.length > 0) }
+        : {}),
       total,
       offset,
       limit: limitRes.value,
@@ -2348,6 +2457,7 @@ async function executeMcpTool(
         date: o.createdAt,
         status: o.status,
         statusLabel: o.statusLabel,
+        paymentStatus: o.paymentStatus || null,
         trackingNumber: o.trackingNumber || null,
         carrier: o.carrier || null,
         estimatedShipDate: o.estimatedShipDate || null,
@@ -2404,7 +2514,7 @@ async function executeMcpTool(
     });
   }
 
-  // 8. account — Validate action FIRST, then require Bearer Token or Session (NEVER X-User-Email alone!)
+  // 8. account — Validate action FIRST, then operate under authenticated principal
   if (name === "account") {
     const keyCheck = checkAllowedKeys(
       args,
@@ -2429,28 +2539,18 @@ async function executeMcpTool(
     });
     if (!actionRes.ok) return actionRes.err;
 
-    const user = await authenticateMcpUser(request, env);
-    if (!user) {
-      return mcpErr(
-        "UNAUTHORIZED",
-        "アカウント操作には認証が必要です（X-User-Email ヘッダー単独では認証できません）。マイページ（https://mono-field.pages.dev/account）で個人用MCPアクセストークンを発行し、Authorization: Bearer <token> ヘッダーを付与してください。",
-        {
-          nextStep: "https://mono-field.pages.dev/account にGoogleログインして個人用MCPトークンを発行してください。",
-        }
-      );
-    }
+    const user = principal;
 
     if (actionRes.value === "saved_get") {
-      const row = await env.DB.prepare(
-        `SELECT customer_name, customer_kana, customer_email, customer_phone, postal_code, prefecture,
-                address_line1, address_line2, delivery_time, payment_method, card_name, card_exp,
-                card_installments, paypay_phone, konbini_store, updated_at,
-                CASE WHEN LENGTH(card_number) >= 4 THEN '•••• •••• •••• ' || SUBSTR(card_number, -4) ELSE '' END AS card_masked
-         FROM user_saved_checkout WHERE user_id = ?`
-      )
-        .bind(user.id)
-        .first();
-      return mcpJsonOk({ ok: true, savedCheckout: row || null });
+      // Never return raw card numbers or unmasked PII without browser step-up re-auth!
+      const { status, data } = await internalApi(env, request, "GET", "/api/account/saved-checkout");
+      if (status >= 400) return mcpErr(mapHttpStatusToCode(status), String(data.error || "保存済み情報の取得に失敗しました。"));
+      return mcpJsonOk({
+        ok: true,
+        savedCheckout: data.savedCheckout || null,
+        locked: Boolean(data.locked ?? true),
+        note: "保存済み個人・決済情報の全文表示・編集は、マイページでのGoogle再認証が必要です（カード番号・CVVは保持しません）。",
+      });
     }
 
     if (actionRes.value === "saved_delete") {
@@ -2466,7 +2566,7 @@ async function executeMcpTool(
         `/api/account/saved-checkout?scope=${encodeURIComponent(scopeRes.value)}`
       );
       if (status >= 400) return mcpErr(mapHttpStatusToCode(status), String(data.error || "削除に失敗しました。"));
-      return mcpJsonOk({ ok: true, deleted: true, scope: scopeRes.value });
+      return mcpJsonOk({ ok: true, committed: true, deleted: true, scope: scopeRes.value });
     }
 
     if (actionRes.value === "saved_save") {
@@ -2486,7 +2586,7 @@ async function executeMcpTool(
           "addressLine2",
           "deliveryTime",
           "paymentMethod",
-          "cardNumber",
+          "paymentToken",
           "cardName",
           "cardExp",
           "cardInstallments",
@@ -2499,7 +2599,7 @@ async function executeMcpTool(
 
       const { status, data } = await internalApi(env, request, "PUT", "/api/account/saved-checkout", args.profile);
       if (status >= 400) return mcpErr(mapHttpStatusToCode(status), String(data.error || "保存に失敗しました。"));
-      return mcpJsonOk({ ok: true, saved: true, savedCheckout: data.savedCheckout || null });
+      return mcpJsonOk({ ok: true, committed: true, saved: true, savedCheckout: data.savedCheckout || null });
     }
 
     if (actionRes.value === "preferences_update") {
@@ -3094,6 +3194,7 @@ function makeJsonResponse(
         "Content-Type": "application/json; charset=utf-8",
         "Content-Length": String(bytes.byteLength),
         "Cache-Control": "no-store",
+        "X-Request-Id": makeRequestId(),
         ...cors,
         ...(extraHeaders || {}),
       },
@@ -3106,7 +3207,8 @@ async function processSingleRpcItem(
   rawItem: unknown,
   request: Request,
   env: ApiEnv,
-  incomingSessionId: string
+  incomingSessionId: string,
+  principal: McpAuthPrincipal
 ): Promise<{
   response: RpcResponseObj | null;
   newSessionId?: string;
@@ -3237,8 +3339,9 @@ async function processSingleRpcItem(
             completions: {},
           },
           serverInfo: SERVER_INFO,
+          authenticatedScopes: principal.scopes,
           instructions:
-            "Mono FIELD low-token MCP v2.4.0. Send Mcp-Session-Id from initialize on all calls. Use 10 tools (catalog, product, rankings, reviews, coupon, order, orders_lookup, account, support, compliance), 3 resources + 2 templates (monofield://products/{productId}, monofield://safety/{noticeId}), prompts, logging/setLevel, and completion/complete.",
+            "Mono FIELD authenticated low-token MCP v2.5.0. Authorization: Bearer <token> is required on all POST/DELETE calls with separated read/write scopes. Send Mcp-Session-Id from initialize on subsequent calls. All tool calls return requestId and committed status; on network interruption verify orders via orders_lookup(idempotencyKey).",
         },
       },
     };
@@ -3460,7 +3563,7 @@ async function processSingleRpcItem(
       };
     }
     const toolArgs = (params.arguments as Record<string, unknown>) || {};
-    const out = await executeMcpTool(params.name.trim(), toolArgs, env, request, incomingSessionId);
+    const out = await executeMcpTool(params.name.trim(), toolArgs, env, request, incomingSessionId, principal);
     return {
       response: {
         jsonrpc: "2.0",
@@ -3540,6 +3643,33 @@ export async function handleMcpRequest(request: Request, env: ApiEnv): Promise<R
     return applySecurityHeaders(new Response(isHead ? null : bytes, { status: 200, headers }), { noindex: true });
   }
 
+  if (request.method !== "POST" && request.method !== "DELETE") {
+    return makeJsonResponse(
+      { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Method Not Allowed" } },
+      405,
+      request
+    );
+  }
+
+  // Mandatory authentication on ALL POST and DELETE MCP calls!
+  const principal = await authenticateMcpUser(request, env);
+  if (!principal) {
+    return makeJsonResponse(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32001,
+          message:
+            "認証が必要です。マイページ（https://mono-field.pages.dev/account?tab=mcp）で個人用MCPアクセストークンを発行し、Authorization: Bearer <token> ヘッダーを付与してください（読み取り専用 'read' と書き込み可能 'read,write' を選択可能）。",
+        },
+      },
+      401,
+      request,
+      { "WWW-Authenticate": 'Bearer realm="Mono FIELD MCP", error="invalid_token"' }
+    );
+  }
+
   if (request.method === "DELETE") {
     const sid = (request.headers.get("Mcp-Session-Id") || "").trim();
     if (!sid) {
@@ -3551,14 +3681,6 @@ export async function handleMcpRequest(request: Request, env: ApiEnv): Promise<R
       return makeJsonResponse({ ok: false, error: "指定されたセッションが見つかりません。" }, 404, request);
     }
     return makeJsonResponse({ ok: true, terminated: true, sessionId: sid }, 200, request);
-  }
-
-  if (request.method !== "POST") {
-    return makeJsonResponse(
-      { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Method Not Allowed" } },
-      405,
-      request
-    );
   }
 
   let parsed: unknown;
@@ -3594,7 +3716,7 @@ export async function handleMcpRequest(request: Request, env: ApiEnv): Promise<R
     let activeSid = incomingSessionId;
 
     for (const item of parsed) {
-      const res = await processSingleRpcItem(item, request, env, activeSid);
+      const res = await processSingleRpcItem(item, request, env, activeSid, principal);
       if (res.newSessionId) {
         issuedSessionId = res.newSessionId;
         activeSid = res.newSessionId;
@@ -3616,7 +3738,7 @@ export async function handleMcpRequest(request: Request, env: ApiEnv): Promise<R
     );
   }
 
-  const single = await processSingleRpcItem(parsed, request, env, incomingSessionId);
+  const single = await processSingleRpcItem(parsed, request, env, incomingSessionId, principal);
   if (!single.response) {
     return applySecurityHeaders(
       new Response(null, { status: 202, headers: { ...cors, "Content-Length": "0" } }),

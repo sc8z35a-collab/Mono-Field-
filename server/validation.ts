@@ -502,7 +502,7 @@ function computeCheckChar(payload: string): string {
   return ID_ALPHABET[acc];
 }
 
-export function generateHighEntropyCode(prefix: "MF" | "RMA" | "INQ" | "SFR"): string {
+export function generateHighEntropyCode(prefix: "MF" | "RMA" | "INQ" | "SFR" | "DSR"): string {
   const compact = getJstNow(0).compact;
   const bytes = new Uint8Array(7);
   crypto.getRandomValues(bytes);
@@ -532,36 +532,107 @@ export function isValidRmaNumberFormat(raw: string): boolean {
 }
 
 /**
+ * GS1 JAN-13 / EAN-13 check digit validator.
+ */
+export function validateJan13(code: string): boolean {
+  if (!/^\d{13}$/.test(code)) return false;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    sum += (code.charCodeAt(i) - 48) * (i % 2 === 0 ? 1 : 3);
+  }
+  return (10 - (sum % 10)) % 10 === code.charCodeAt(12) - 48;
+}
+
+/**
+ * Japan National Tax Agency 13-digit Corporate Number (法人番号) mod-9 check digit validator.
+ */
+export function validateCorporateNumberJp(num: string): boolean {
+  if (!/^\d{13}$/.test(num)) return false;
+  const check = num.charCodeAt(0) - 48;
+  const body = num.slice(1);
+  let sum = 0;
+  for (let n = 1; n <= 12; n++) {
+    const p = body.charCodeAt(12 - n) - 48;
+    const q = n % 2 === 1 ? 1 : 2;
+    sum += p * q;
+  }
+  return 9 - (sum % 9) === check;
+}
+
+/**
  * Detect official impersonation in public reviews / board posts / replies.
  */
 export function isOfficialImpersonation(name: string, role?: string): boolean {
   const combined = `${name || ""} ${role || ""}`.normalize("NFKC").toLowerCase();
-  return (
-    combined.includes("公式") ||
-    combined.includes("mono field") ||
-    combined.includes("monofield") ||
-    combined.includes("運営") ||
-    combined.includes("管理者") ||
-    combined.includes("スタッフ") ||
-    combined.includes("official") ||
-    combined.includes("購入確認済")
-  );
+  const blockedTerms = [
+    "公式",
+    "mono field",
+    "monofield",
+    "モノフィールド",
+    "運営",
+    "事務局",
+    "管理者",
+    "スタッフ",
+    "カスタマーサポート",
+    "サポート担当",
+    "代表取締",
+    "社長",
+    "店長",
+    "official",
+    "admin",
+    "moderator",
+    "staff",
+    "support",
+    "購入確認済",
+    "認証済",
+  ];
+  return blockedTerms.some((term) => combined.includes(term));
 }
 
 /**
- * Detect external URLs, email addresses, or phone numbers in public review submissions.
+ * Detect PII, card numbers, private order/RMA numbers, or prohibited external URLs in public posts.
  */
-export function detectReviewProhibitedContent(text: string): string | null {
-  if (/https?:\/\/|www\.[a-z0-9-]+/i.test(text)) {
-    return "レビュー本文に外部URL・リンクを記載することはできません。";
+export function detectPublicPiiLeakage(
+  text: string,
+  options?: { blockExternalUrls?: boolean; contextLabel?: string }
+): string | null {
+  const label = options?.contextLabel || "公開投稿";
+  const normalized = text.normalize("NFKC");
+
+  if (options?.blockExternalUrls !== false) {
+    if (/https?:\/\/|www\.[a-z0-9-]+/i.test(normalized)) {
+      return `${label}に外部URL・リンクを記載することはできません。`;
+    }
   }
-  if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(text)) {
-    return "プライバシー保護のため、レビュー本文にメールアドレスを記載しないでください。";
+  if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(normalized)) {
+    return `個人情報保護のため、${label}にメールアドレスを記載しないでください。`;
   }
-  if (/(?:\+?81|0)\d{1,4}[-\s]?\d{2,4}[-\s]?\d{3,4}/.test(text)) {
-    return "プライバシー保護のため、レビュー本文に電話番号を記載しないでください。";
+  if (/(?:\+?81|0)\d{1,4}[-\s]?\d{2,4}[-\s]?\d{3,4}/.test(normalized)) {
+    return `個人情報保護のため、${label}に電話番号を記載しないでください。`;
+  }
+  if (/(?:\d[-\s]?){14,16}/.test(normalized)) {
+    const matches = normalized.match(/(?:\d[-\s]?){14,16}/g) || [];
+    for (const m of matches) {
+      const digits = m.replace(/\D/g, "");
+      if (digits.length >= 14 && digits.length <= 16) {
+        return `セキュリティ保護のため、${label}にクレジットカード番号や口座番号等の長い数列を記載しないでください。`;
+      }
+    }
+  }
+  if (/\b(?:MF|RMA|INQ|SFR|DSR)-\d{8}-[A-Z0-9]{4,8}\b/i.test(normalized)) {
+    return `個人情報保護のため、${label}にご注文番号・受付番号を記載しないでください（お問い合わせ窓口をご利用ください）。`;
+  }
+  if (/〒\s*\d{3}-\d{4}/.test(normalized)) {
+    return `個人情報保護のため、${label}に郵便番号・ご住所を記載しないでください。`;
   }
   return null;
+}
+
+/**
+ * Detect external URLs, email addresses, card numbers, order IDs, or phone numbers in public review submissions.
+ */
+export function detectReviewProhibitedContent(text: string): string | null {
+  return detectPublicPiiLeakage(text, { blockExternalUrls: true, contextLabel: "レビュー本文" });
 }
 
 // =====================================================================

@@ -185,27 +185,132 @@ export function verifyCsrfOrigin(request: Request): { ok: boolean; reason?: stri
   return { ok: true };
 }
 
+export function maskIpPrefix(ip: string | null | undefined): string {
+  const s = (ip || "").trim();
+  if (!s || s === "unknown") return "unknown";
+  if (s === "127.0.0.1" || s === "::1") return "local";
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) {
+    const parts = s.split(".");
+    return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+  }
+  if (s.includes(":")) {
+    const parts = s.split(":").slice(0, 3).filter(Boolean);
+    return `${parts.join(":")}::/48`;
+  }
+  return "masked";
+}
+
+export function parseDeviceLabel(userAgent: string | null | undefined): string {
+  const ua = (userAgent || "").trim();
+  if (!ua) return "不明なクライアント";
+  if (/mcp|curl|python|node|undici|httpx/i.test(ua)) return "API / MCP クライアント";
+  let browser = "Browser";
+  if (/Edg\//i.test(ua)) browser = "Edge";
+  else if (/Chrome\//i.test(ua) && !/Chromium/i.test(ua)) browser = "Chrome";
+  else if (/Firefox\//i.test(ua)) browser = "Firefox";
+  else if (/Safari\//i.test(ua) && !/Chrome/i.test(ua)) browser = "Safari";
+
+  let os = "Unknown OS";
+  if (/iPhone|iPad|iPod/i.test(ua)) os = "iOS";
+  else if (/Android/i.test(ua)) os = "Android";
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = "macOS";
+  else if (/Windows/i.test(ua)) os = "Windows";
+  else if (/Linux/i.test(ua)) os = "Linux";
+  return `${browser} / ${os}`;
+}
+
+export function isAuthorizedTestRequest(
+  request: Request,
+  env: { TEST_MODE?: string; TEST_MODE_SECRET?: string }
+): boolean {
+  if (env.TEST_MODE === "1" || env.TEST_MODE === "true") return true;
+  const headerFlag = (request.headers.get("X-MonoField-Test-Mode") || "").trim();
+  if (headerFlag !== "1" && headerFlag.toLowerCase() !== "true") return false;
+  const secret = (env.TEST_MODE_SECRET || "").trim();
+  const provided = (request.headers.get("X-MonoField-Test-Secret") || "").trim();
+  if (secret && provided && timingSafeEqualStr(secret, provided)) return true;
+  return false;
+}
+
+async function shortHashHex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest))
+    .slice(0, 6)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+const SENSITIVE_AUDIT_KEY_RE =
+  /pass(word|code)|secret|token|cvv|csc|cvc|card_?number|pan|authorization|cookie|email|phone|tel|address|postal|kana|customer_?name|holder_?name|paypay_?phone|ip_?address/i;
+
+function scrubPiiString(raw: string): string {
+  return raw
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
+    .replace(/\b(?:\d{4}[-\s]?){3}\d{2,4}\b/g, "[REDACTED_CARD]")
+    .replace(/(?:\+?81|0)\d{1,4}[-\s]\d{2,4}[-\s]\d{3,4}/g, "[REDACTED_PHONE]")
+    .replace(/\b(?:mf_tok_|tok_mf_|pm_mf_|eyJ)[A-Za-z0-9._-]{8,}\b/g, "[REDACTED_TOKEN]");
+}
+
+export function sanitizeAuditDetail(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined) return value;
+  if (depth > 5) return "[TRUNCATED]";
+  if (typeof value === "string") return scrubPiiString(value).slice(0, 600);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => sanitizeAuditDetail(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_AUDIT_KEY_RE.test(k)) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = sanitizeAuditDetail(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return String(value).slice(0, 200);
+}
+
+async function sanitizeAuditActor(actor: string, actorType: AuditEntry["actorType"]): Promise<string> {
+  const clean = (actor || "").trim();
+  if (!clean || clean === "unknown") return actorType;
+  // Never store raw emails or raw IPs in immutable audit logs
+  if (clean.includes("@")) {
+    const h = await shortHashHex(clean.toLowerCase());
+    const prefix = actorType === "admin" ? "op" : actorType === "mcp" ? "mcp" : "usr";
+    return `${prefix}_${h}`;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || clean.includes(":")) {
+    return `net_${await shortHashHex(clean)}`;
+  }
+  return scrubPiiString(clean).slice(0, 80);
+}
+
 export async function writeAuditLog(db: D1Database, entry: AuditEntry): Promise<void> {
   try {
-    const detailStr =
+    const safeActor = await sanitizeAuditActor(entry.actor, entry.actorType);
+    const safeIp = maskIpPrefix(entry.ipAddress);
+    const sanitizedDetail =
       entry.detail == null
         ? null
         : typeof entry.detail === "string"
-          ? entry.detail.slice(0, 1500)
-          : JSON.stringify(entry.detail).slice(0, 1500);
+          ? scrubPiiString(entry.detail).slice(0, 1500)
+          : JSON.stringify(sanitizeAuditDetail(entry.detail)).slice(0, 1500);
     await db
       .prepare(
         `INSERT INTO audit_logs (actor, actor_type, action, resource_type, resource_id, ip_address, detail, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
-        entry.actor.slice(0, 120),
+        safeActor,
         entry.actorType,
         entry.action.slice(0, 80),
         entry.resourceType.slice(0, 60),
-        entry.resourceId ? entry.resourceId.slice(0, 80) : null,
-        entry.ipAddress ? entry.ipAddress.slice(0, 64) : null,
-        detailStr,
+        entry.resourceId ? scrubPiiString(entry.resourceId).slice(0, 80) : null,
+        safeIp,
+        sanitizedDetail,
         getJstNow().isoTimestamp
       )
       .run();

@@ -19,6 +19,9 @@ export interface MailEnv {
   };
   RESEND_API_KEY?: string;
   BREVO_API_KEY?: string;
+  SENDGRID_API_KEY?: string;
+  EMAIL_WEBHOOK_URL?: string;
+  EMAIL_WEBHOOK_SECRET?: string;
   MAIL_FROM?: string;
 }
 
@@ -72,7 +75,17 @@ export type OrderEmailType =
   | "payment_confirmed"
   | "shipment_dispatched"
   | "order_cancelled"
-  | "rma_status_update";
+  | "rma_status_update"
+  | "refund_completed"
+  | "chargeback_notice";
+
+export type SystemEmailType =
+  | "security_login_new_device"
+  | "security_reauth"
+  | "security_mcp_token_issued"
+  | "security_account_deleted"
+  | "security_privacy_dsr"
+  | "security_password_auth_notice";
 
 export interface StoredOrderEmail {
   id: number;
@@ -467,6 +480,71 @@ async function attemptExternalDelivery(
       }
     } catch (err) {
       console.error("Brevo delivery failed:", err);
+    }
+  }
+
+  // 4. SendGrid v3 Mail Send API (if SENDGRID_API_KEY configured)
+  if (env.SENDGRID_API_KEY) {
+    try {
+      const senderEmail = env.MAIL_FROM || "orders@monofield.jp";
+      const resp = await fetch("https://api.sendgrid.com/v3/mail/send", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.SENDGRID_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          personalizations: [{ to: [{ email: email.toAddress }] }],
+          from: { email: senderEmail, name: "株式会社Mono FIELD" },
+          reply_to: { email: "support@monofield.jp", name: "Mono FIELD カスタマーサポート" },
+          subject: email.subject,
+          content: [
+            { type: "text/plain", value: email.textBody },
+            { type: "text/html", value: email.htmlBody },
+          ],
+        }),
+      });
+      if (resp.ok) {
+        return {
+          status: "sent",
+          provider: "sendgrid",
+          messageId: resp.headers.get("x-message-id") || `sg-${Date.now()}`,
+        };
+      }
+    } catch (err) {
+      console.error("SendGrid delivery failed:", err);
+    }
+  }
+
+  // 5. Signed Transactional Mail Webhook (e.g., AWS SES / Postmark / SMTP relay worker)
+  if (env.EMAIL_WEBHOOK_URL) {
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (env.EMAIL_WEBHOOK_SECRET) {
+        headers["Authorization"] = `Bearer ${env.EMAIL_WEBHOOK_SECRET}`;
+      }
+      const resp = await fetch(env.EMAIL_WEBHOOK_URL, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          from: env.MAIL_FROM || email.fromAddress,
+          to: email.toAddress,
+          replyTo: "support@monofield.jp",
+          subject: email.subject,
+          text: email.textBody,
+          html: email.htmlBody,
+        }),
+      });
+      if (resp.ok) {
+        const data = (await resp.json().catch(() => ({}))) as { messageId?: string; id?: string };
+        return {
+          status: "sent",
+          provider: "mail_webhook",
+          messageId: data.messageId || data.id || `wh-${Date.now()}`,
+        };
+      }
+    } catch (err) {
+      console.error("Mail webhook delivery failed:", err);
     }
   }
 
@@ -938,3 +1016,175 @@ export async function getEmailsForOrders(
   }
   return map;
 }
+
+export async function dispatchRefundCompletedEmail(
+  env: MailEnv,
+  params: {
+    orderNumber: string;
+    customerName: string;
+    customerEmail: string;
+    refundAmount: number;
+    totalRefunded: number;
+    orderTotal: number;
+    paymentMethodLabel: string;
+    transactionId: string;
+    pointsClawback: number;
+    reason: string;
+    isPartial: boolean;
+  },
+  nowJstIso: string
+): Promise<StoredOrderEmail> {
+  const fromAddress = "株式会社Mono FIELD 返金・経理窓口 <orders@monofield.jp>";
+  const kindLabel = params.isPartial ? "一部返金" : "全額返金";
+  const subject = `【Mono FIELD】${kindLabel}処理完了のご連絡（ご注文番号：${params.orderNumber}）`;
+  const textBody = [
+    `${params.customerName} 様`,
+    "",
+    `株式会社Mono FIELDをご利用いただき、誠にありがとうございます。`,
+    `下記ご注文につきまして、${kindLabel}の処理が完了いたしましたのでご連絡申し上げます。`,
+    "",
+    `■ 返金明細`,
+    `・ご注文番号：${params.orderNumber}`,
+    `・決済トランザクションID：${params.transactionId}`,
+    `・今回返金額：¥${params.refundAmount.toLocaleString("ja-JP")}（税込）`,
+    `・累計返金額：¥${params.totalRefunded.toLocaleString("ja-JP")} / ご注文合計 ¥${params.orderTotal.toLocaleString("ja-JP")}`,
+    `・返金方法：${params.paymentMethodLabel}経由（カード締日により翌月以降の明細調整となる場合があります）`,
+    `・付与ポイント調整：${params.pointsClawback > 0 ? `-${params.pointsClawback.toLocaleString("ja-JP")} pt` : "調整なし"}`,
+    `・返金事由：${params.reason}`,
+    `・処理日時：${nowJstIso}`,
+    "",
+    `※ 適格請求書（インボイス登録番号：T5011001154829）の返還明細として保管いただけます。`,
+    `ご不明点がございましたら、ご注文番号を添えて support@monofield.jp または 03-6412-8840（平日10:00〜18:00）までご連絡ください。`,
+    "",
+    "----------------------------------------------------------------",
+    "株式会社Mono FIELD カスタマーサポート / 経理管理課",
+    "東京都渋谷区渋谷2-19-15 MF渋谷スクエア 6F",
+    "https://mono-field.pages.dev/orders",
+    "----------------------------------------------------------------",
+  ].join("\n");
+
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Sans','Yu Gothic',sans-serif;color:#0f1111;line-height:1.7;">
+  <div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
+    <div style="background:#131921;color:#ffffff;padding:16px 24px;">
+      <div style="font-size:11px;letter-spacing:0.12em;color:#febd69;">MONO FIELD REFUND NOTICE</div>
+      <h1 style="margin:4px 0 0;font-size:18px;">${escHtml(kindLabel)}処理完了のご連絡</h1>
+    </div>
+    <div style="padding:20px 24px;font-size:14px;">
+      <p>${escHtml(params.customerName)} 様</p>
+      <p>ご注文番号 <strong>${escHtml(params.orderNumber)}</strong> の${escHtml(kindLabel)}処理が完了いたしました。</p>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #d5d9d9;">
+        <tr><th style="text-align:left;padding:8px 10px;background:#f0f2f2;width:36%;">今回返金額</th><td style="padding:8px 10px;"><strong>¥${params.refundAmount.toLocaleString("ja-JP")}</strong>（税込）</td></tr>
+        <tr><th style="text-align:left;padding:8px 10px;background:#f0f2f2;border-top:1px solid #d5d9d9;">累計返金額</th><td style="padding:8px 10px;border-top:1px solid #d5d9d9;">¥${params.totalRefunded.toLocaleString("ja-JP")} / ¥${params.orderTotal.toLocaleString("ja-JP")}</td></tr>
+        <tr><th style="text-align:left;padding:8px 10px;background:#f0f2f2;border-top:1px solid #d5d9d9;">決済ID</th><td style="padding:8px 10px;border-top:1px solid #d5d9d9;">${escHtml(params.transactionId)}</td></tr>
+        <tr><th style="text-align:left;padding:8px 10px;background:#f0f2f2;border-top:1px solid #d5d9d9;">ポイント調整</th><td style="padding:8px 10px;border-top:1px solid #d5d9d9;">${params.pointsClawback > 0 ? `-${params.pointsClawback} pt` : "なし"}</td></tr>
+        <tr><th style="text-align:left;padding:8px 10px;background:#f0f2f2;border-top:1px solid #d5d9d9;">返金事由</th><td style="padding:8px 10px;border-top:1px solid #d5d9d9;">${escHtml(params.reason)}</td></tr>
+      </table>
+      <p style="font-size:12px;color:#565959;margin-top:14px;">適格請求書発行事業者登録番号：T5011001154829 ／ 株式会社Mono FIELD</p>
+    </div>
+  </div>
+</body></html>`;
+
+  return persistAndSendSingleEmail(env, {
+    orderNumber: params.orderNumber,
+    emailType: "refund_completed",
+    fromAddress,
+    toAddress: params.customerEmail,
+    subject,
+    textBody,
+    htmlBody,
+    nowJstIso,
+  });
+}
+
+export async function dispatchChargebackNoticeEmail(
+  env: MailEnv,
+  params: {
+    orderNumber: string;
+    customerName: string;
+    customerEmail: string;
+    stage: "disputed" | "lost" | "won";
+    amount: number;
+    note: string;
+  },
+  nowJstIso: string
+): Promise<StoredOrderEmail> {
+  const fromAddress = "株式会社Mono FIELD 決済管理窓口 <security@monofield.jp>";
+  const stageLabel =
+    params.stage === "disputed"
+      ? "決済異議申立（チャージバック）受付・確認中"
+      : params.stage === "lost"
+        ? "チャージバック確定（決済取消・返金確定）"
+        : "チャージバック異議解消（決済維持確定）";
+  const subject = `【Mono FIELD】決済状況更新（${stageLabel}：${params.orderNumber}）`;
+  const textBody = [
+    `${params.customerName} 様`,
+    "",
+    `ご注文番号 ${params.orderNumber} の決済に関して、決済代行会社・カード発行会社からの通知に基づき注文ステータスを更新いたしました。`,
+    `・対象金額：¥${params.amount.toLocaleString("ja-JP")}`,
+    `・現在の状態：${stageLabel}`,
+    `・記録メモ：${params.note || "決済会社通知に基づくステータス反映"}`,
+    `・更新日時：${nowJstIso}`,
+    "",
+    "本件にお心当たりがない場合や詳細確認が必要な場合は、security@monofield.jp または 03-6412-8840（平日10:00〜18:00）まで速やかにご連絡ください。",
+  ].join("\n");
+
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Sans','Yu Gothic',sans-serif;color:#0f1111;"><div style="max-width:620px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;padding:20px 24px;"><h1 style="font-size:17px;margin-top:0;">${escHtml(stageLabel)}</h1><p>${escHtml(params.customerName)} 様（注文番号：<strong>${escHtml(params.orderNumber)}</strong>）</p><p>対象金額：¥${params.amount.toLocaleString("ja-JP")} ／ 記録メモ：${escHtml(params.note || "決済会社通知反映")}</p><p style="font-size:12px;color:#565959;">お問い合わせ：security@monofield.jp ／ 03-6412-8840（平日10:00〜18:00）</p></div></body></html>`;
+
+  return persistAndSendSingleEmail(env, {
+    orderNumber: params.orderNumber,
+    emailType: "chargeback_notice",
+    fromAddress,
+    toAddress: params.customerEmail,
+    subject,
+    textBody,
+    htmlBody,
+    nowJstIso,
+  });
+}
+
+export async function dispatchSystemSecurityEmail(
+  env: MailEnv,
+  params: {
+    userId?: string | null;
+    emailType: SystemEmailType;
+    toAddress: string;
+    subject: string;
+    textBody: string;
+  },
+  nowJstIso: string
+): Promise<{ status: string; provider: string; messageId: string | null }> {
+  const fromAddress = "株式会社Mono FIELD セキュリティ・アカウント通知 <security@monofield.jp>";
+  const recipient = params.toAddress.trim().toLowerCase();
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Sans','Yu Gothic',sans-serif;color:#0f1111;line-height:1.7;"><div style="max-width:620px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;"><div style="background:#131921;color:#fff;padding:14px 20px;"><div style="font-size:11px;color:#febd69;letter-spacing:0.1em;">MONO FIELD ACCOUNT SECURITY</div><h1 style="margin:4px 0 0;font-size:16px;">${escHtml(params.subject)}</h1></div><div style="padding:18px 20px;font-size:13.5px;white-space:pre-line;">${escHtml(params.textBody)}</div></div></body></html>`;
+
+  const delivery = await attemptExternalDelivery(env, {
+    fromAddress,
+    toAddress: recipient,
+    subject: params.subject,
+    textBody: params.textBody,
+    htmlBody,
+  });
+
+  await env.DB.prepare(`
+    INSERT INTO system_emails (user_id, email_type, from_address, to_address, subject, text_body, html_body, delivery_status, delivery_provider, provider_message_id, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+    .bind(
+      params.userId || null,
+      params.emailType,
+      fromAddress,
+      recipient,
+      params.subject,
+      params.textBody,
+      htmlBody,
+      delivery.status,
+      delivery.provider,
+      delivery.messageId,
+      nowJstIso
+    )
+    .run()
+    .catch((err) => console.error("Failed to record system_emails:", err));
+
+  return delivery;
+}
+

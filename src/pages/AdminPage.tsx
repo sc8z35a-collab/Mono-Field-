@@ -11,8 +11,30 @@ type AdminTab = "dashboard" | "orders" | "inventory" | "returns" | "emails" | "c
 interface OperatorInfo {
   id: string;
   name: string;
-  role: string;
+  role: "super_admin" | "operations" | "compliance" | string;
+  permissions?: string[];
   expiresAt?: string;
+}
+
+interface BackupSnapshotSummary {
+  generatedAt: string;
+  totalRows: number;
+  checksumSha256: string;
+  tables: Array<{ table: string; rows: number }>;
+}
+
+interface TestDataSummary {
+  counts: {
+    orders: number;
+    reviews: number;
+    inquiries: number;
+    safetyReports: number;
+    boardPosts: number;
+    paymentTransactions: number;
+    returnRequests: number;
+    orderEmails: number;
+  };
+  total: number;
 }
 
 interface DashboardData {
@@ -195,7 +217,7 @@ async function adminFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPageProps) {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [operator, setOperator] = useState<OperatorInfo | null>(null);
-  const [loginEmail, setLoginEmail] = useState("admin@monofield.jp");
+  const [loginEmail, setLoginEmail] = useState("");
   const [loginPasscode, setLoginPasscode] = useState("");
   const [loginError, setLoginError] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
@@ -210,6 +232,8 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
   const [orderStatusFilter, setOrderStatusFilter] = useState("all");
   const [orderSearch, setOrderSearch] = useState("");
   const [trackingDrafts, setTrackingDrafts] = useState<Record<string, string>>({});
+  const [refundAmountDrafts, setRefundAmountDrafts] = useState<Record<string, string>>({});
+  const [refundReasonDrafts, setRefundReasonDrafts] = useState<Record<string, string>>({});
 
   const [invProducts, setInvProducts] = useState<AdminInventoryProduct[]>([]);
   const [invMovements, setInvMovements] = useState<AdminInventoryMovement[]>([]);
@@ -231,6 +255,12 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
   const [newNoticeDetails, setNewNoticeDetails] = useState("");
 
   const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
+  const [backupSnapshot, setBackupSnapshot] = useState<BackupSnapshotSummary | null>(null);
+  const [testDataSummary, setTestDataSummary] = useState<TestDataSummary | null>(null);
+
+  const isSuperAdmin = operator?.role === "super_admin";
+  const canOps = operator?.role === "super_admin" || operator?.role === "operations";
+  const canCompliance = operator?.role === "super_admin" || operator?.role === "compliance";
 
   const loadTab = useCallback(
     async (target: AdminTab) => {
@@ -258,8 +288,12 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
         } else if (target === "compliance") {
           setCompliance(await adminFetch<AdminComplianceData>("/api/admin/compliance"));
         } else if (target === "audit") {
-          const d = await adminFetch<{ logs: AuditLogRow[] }>("/api/admin/audit-logs");
-          setAuditLogs(d.logs);
+          const [logsData, testRes] = await Promise.all([
+            adminFetch<{ logs: AuditLogRow[] }>("/api/admin/audit-logs"),
+            adminFetch<TestDataSummary>("/api/admin/test-data").catch(() => null),
+          ]);
+          setAuditLogs(logsData.logs);
+          if (testRes) setTestDataSummary(testRes);
         }
       } catch (err) {
         setBanner({ type: "error", text: err instanceof Error ? err.message : "データの読み込みに失敗しました。" });
@@ -296,7 +330,8 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
       });
       setOperator(res.operator);
       setLoginPasscode("");
-      setBanner({ type: "success", text: `${res.operator.name} として運営管理コンソールへサインインしました。` });
+      setTab(res.operator.role === "compliance" ? "compliance" : "dashboard");
+      setBanner({ type: "success", text: `${res.operator.name}（権限：${res.operator.role}）としてサインインしました。` });
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : "サインインに失敗しました。");
     } finally {
@@ -308,6 +343,8 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
     await adminFetch("/api/admin/logout", { method: "POST" }).catch(() => {});
     setOperator(null);
     setBanner(null);
+    setBackupSnapshot(null);
+    setTestDataSummary(null);
   };
 
   const runOrderAction = async (
@@ -341,6 +378,87 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
     }
   };
 
+  const handleManualRefund = async (o: AdminOrderItem) => {
+    const remaining = Math.max(0, o.total - (o.refundedAmount || 0));
+    const amt = Number(refundAmountDrafts[o.orderNumber] || remaining);
+    if (!Number.isInteger(amt) || amt <= 0 || amt > remaining) {
+      setBanner({ type: "error", text: `返金額は 1〜${remaining.toLocaleString("ja-JP")} 円の整数で指定してください。` });
+      return;
+    }
+    if (!window.confirm(`${o.orderNumber} に対して ${formatYen(amt)} の返金を実行しますか？`)) return;
+    setBusyKey(`${o.orderNumber}:refund`);
+    setBanner(null);
+    try {
+      const res = await adminFetch<{ message?: string }>(`/api/admin/orders/${encodeURIComponent(o.orderNumber)}/refund`, {
+        method: "POST",
+        body: JSON.stringify({
+          amount: amt,
+          reason: refundReasonDrafts[o.orderNumber]?.trim() || "管理コンソールからの返金処理",
+        }),
+      });
+      setBanner({ type: "success", text: res.message || `${o.orderNumber} の返金処理を実行しました。` });
+      await loadTab("orders");
+      onInventoryOrOrderChanged?.();
+    } catch (err) {
+      setBanner({ type: "error", text: err instanceof Error ? err.message : "返金処理に失敗しました。" });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleChargebackAction = async (orderNumber: string, stage: "disputed" | "lost" | "won") => {
+    const labels = { disputed: "チャージバック係争開始", lost: "チャージバック敗訴確定", won: "チャージバック反証勝訴" };
+    if (!window.confirm(`${orderNumber} に対して「${labels[stage]}」を反映しますか？`)) return;
+    setBusyKey(`${orderNumber}:cb:${stage}`);
+    setBanner(null);
+    try {
+      const res = await adminFetch<{ message?: string }>(`/api/admin/orders/${encodeURIComponent(orderNumber)}/chargeback`, {
+        method: "POST",
+        body: JSON.stringify({ stage, reason: labels[stage] }),
+      });
+      setBanner({ type: "success", text: res.message || `${orderNumber} のチャージバック状態を更新しました。` });
+      await loadTab("orders");
+      onInventoryOrOrderChanged?.();
+    } catch (err) {
+      setBanner({ type: "error", text: err instanceof Error ? err.message : "チャージバック更新に失敗しました。" });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleVerifyBackupSnapshot = async () => {
+    setBusyKey("backup:snapshot");
+    setBanner(null);
+    try {
+      const snap = await adminFetch<BackupSnapshotSummary>("/api/admin/backup/snapshot");
+      setBackupSnapshot(snap);
+      setBanner({
+        type: "success",
+        text: `D1バックアップ整合性スナップショットを検証しました（全${snap.tables.length}テーブル / ${snap.totalRows}件 / SHA-256: ${snap.checksumSha256.slice(0, 16)}...）。`,
+      });
+    } catch (err) {
+      setBanner({ type: "error", text: err instanceof Error ? err.message : "バックアップ検証に失敗しました。" });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePurgeTestData = async () => {
+    if (!window.confirm("テスト区分（is_test = 1）の注文・レビュー・掲示板・問い合わせデータを本番DBから完全に削除しますか？")) return;
+    setBusyKey("testdata:purge");
+    setBanner(null);
+    try {
+      const res = await adminFetch<{ message?: string }>("/api/admin/test-data", { method: "DELETE" });
+      setBanner({ type: "success", text: res.message || "テストデータを完全に削除しました。" });
+      await loadTab("audit");
+      onInventoryOrOrderChanged?.();
+    } catch (err) {
+      setBanner({ type: "error", text: err instanceof Error ? err.message : "テストデータ削除に失敗しました。" });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleAdjustInventory = async (p: AdminInventoryProduct, delta?: number) => {
     setBusyKey(`inv:${p.id}`);
     setBanner(null);
@@ -353,7 +471,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
       };
       if (delta !== undefined) body.delta = delta;
       else if (customStock !== undefined && customStock !== "") body.newStock = Number(customStock);
-      if (customPrice !== undefined && customPrice !== "") body.newPrice = Number(customPrice);
+      if (isSuperAdmin && customPrice !== undefined && customPrice !== "") body.newPrice = Number(customPrice);
 
       await adminFetch(`/api/admin/inventory/${encodeURIComponent(p.id)}/adjust`, {
         method: "POST",
@@ -387,7 +505,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
       });
       setBanner({
         type: "success",
-        text: `${rmaNumber} のステータスを更新し、お客様へ公式進捗メールを送信しました。`,
+        text: `${rmaNumber} のステータスを更新し、お客様へ公式進捗・返金メールを送信しました。`,
       });
       await loadTab("returns");
       onInventoryOrOrderChanged?.();
@@ -476,7 +594,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
             株式会社Mono FIELD 運営管理コンソール
           </h1>
           <p style={{ margin: "0 0 1.25rem", fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.7 }}>
-            受注・出荷（OMS）、在庫台帳（WMS）、返品・保証（RMA）、公式メール配信、コンプライアンスおよびセキュリティ監査ログを統合管理する関係者専用システムです。
+            権限分離（統括管理／受注出荷・在庫／法務コンプライアンス）に対応した関係者専用コンソールです。社内発行のオペレーターIDと管理パスコードを入力してください。
           </p>
 
           <form onSubmit={handleLogin}>
@@ -487,6 +605,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
                 type="email"
                 required
                 autoComplete="username"
+                placeholder="operator@monofield.jp"
                 value={loginEmail}
                 onChange={(e) => setLoginEmail(e.target.value)}
               />
@@ -504,7 +623,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
             </div>
 
             {loginError && (
-              <div className="alert-box error" style={{ marginBottom: "0.9rem" }}>
+              <div className="alert-box error" role="alert" style={{ marginBottom: "0.9rem" }}>
                 {loginError}
               </div>
             )}
@@ -530,16 +649,32 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
     return `${p.sku} ${p.name} ${p.brand} ${p.category}`.toLowerCase().includes(q);
   });
 
+  const allowedTabs: Array<[AdminTab, string]> = [
+    ["dashboard", "1. ダッシュボード"],
+    ...(canOps ? ([["orders", "2. 注文・出荷・返金 (OMS)"]] as Array<[AdminTab, string]>) : []),
+    ...(canOps ? ([["inventory", "3. 在庫・入出庫台帳 (WMS)"]] as Array<[AdminTab, string]>) : []),
+    ...(canOps ? ([["returns", "4. 返品・保証 (RMA)"]] as Array<[AdminTab, string]>) : []),
+    ...(canOps ? ([["emails", "5. 公式メール配信ログ"]] as Array<[AdminTab, string]>) : []),
+    ...(canCompliance ? ([["compliance", "6. 掲示板・安全・問合"]] as Array<[AdminTab, string]>) : []),
+    ...(isSuperAdmin ? ([["audit", "7. 監査ログ・DR・テスト分離"]] as Array<[AdminTab, string]>) : []),
+  ];
+
   return (
     <div className="container admin-layout" style={{ paddingTop: "1.5rem", paddingBottom: "4.5rem" }}>
       <div className="admin-header-bar">
         <div>
-          <div className="eyebrow">MONO FIELD OPERATIONS CONSOLE (OMS / WMS / RMA / AUDIT)</div>
+          <div className="eyebrow">MONO FIELD OPERATIONS CONSOLE (RBAC / OMS / WMS / RMA / DR / AUDIT)</div>
           <h1 style={{ margin: "0.2rem 0 0", fontSize: "20px", fontWeight: 700 }}>
             運営管理コンソール
           </h1>
-          <div style={{ fontSize: "12px", color: "var(--ink-muted)", marginTop: "0.2rem" }}>
-            ログイン中：<strong>{operator.name}</strong>（権限：{operator.role}）
+          <div style={{ fontSize: "12px", color: "var(--ink-muted)", marginTop: "0.2rem", display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+            <span>ログイン中：<strong>{operator.name}</strong></span>
+            <span className="ec-badge ok mono">ROLE: {operator.role}</span>
+            {operator.permissions && (
+              <span className="mono" style={{ fontSize: "11px" }}>
+                権限：{operator.permissions.join(", ")}
+              </span>
+            )}
           </div>
         </div>
         <div style={{ display: "flex", gap: "0.55rem", flexWrap: "wrap" }}>
@@ -556,15 +691,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
       </div>
 
       <nav className="admin-tabs" aria-label="管理機能タブ">
-        {([
-          ["dashboard", "1. ダッシュボード"],
-          ["orders", "2. 注文・出荷管理 (OMS)"],
-          ["inventory", "3. 在庫・入出庫台帳 (WMS)"],
-          ["returns", "4. 返品・保証 (RMA)"],
-          ["emails", "5. 公式メール配信ログ"],
-          ["compliance", "6. 掲示板・安全・問合"],
-          ["audit", "7. セキュリティ監査ログ"],
-        ] as Array<[AdminTab, string]>).map(([key, label]) => (
+        {allowedTabs.map(([key, label]) => (
           <button
             key={key}
             type="button"
@@ -577,7 +704,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
       </nav>
 
       {banner && (
-        <div className={`alert-box ${banner.type}`} style={{ marginBottom: "1rem" }}>
+        <div className={`alert-box ${banner.type}`} role="status" style={{ marginBottom: "1rem" }}>
           {banner.text}
         </div>
       )}
@@ -587,9 +714,9 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
         <div>
           <div className="admin-kpi-grid">
             <div className="admin-kpi-card">
-              <span>有効売上累計（税込）</span>
+              <span>有効売上累計（本番・税込）</span>
               <strong className="mono">{formatYen(dashboard.kpis.netRevenue)}</strong>
-              <small>全受注 {dashboard.kpis.totalOrders} 件</small>
+              <small>本番受注 {dashboard.kpis.totalOrders} 件（テストデータ分離済）</small>
             </div>
             <div className="admin-kpi-card">
               <span>未出荷（出荷手配待ち・梱包中）</span>
@@ -633,7 +760,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
             </div>
 
             <div className="ec-panel">
-              <h2 style={{ margin: "0 0 0.75rem", fontSize: "15px" }}>最近の受注</h2>
+              <h2 style={{ margin: "0 0 0.75rem", fontSize: "15px" }}>最近の受注（本番）</h2>
               <div className="table-wrapper">
                 <table className="data-table" style={{ fontSize: "12.5px" }}>
                   <thead><tr><th>注文番号</th><th>お客様</th><th>合計</th><th>状態</th></tr></thead>
@@ -654,8 +781,8 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
         </div>
       )}
 
-      {/* TAB 2: OMS ORDERS & SHIPPING */}
-      {tab === "orders" && (
+      {/* TAB 2: OMS ORDERS, SHIPPING, REFUNDS & CHARGEBACKS */}
+      {tab === "orders" && canOps && (
         <div className="ec-panel">
           <div style={{ display: "flex", flexWrap: "wrap", gap: "0.6rem", marginBottom: "1rem", alignItems: "center" }}>
             <select
@@ -670,6 +797,8 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
               <option value="shipped">発送完了（配送中）</option>
               <option value="delivered">配達完了</option>
               <option value="return_requested">返品・保証申請中</option>
+              <option value="chargeback_disputed">チャージバック係争中</option>
+              <option value="chargeback_lost">チャージバック確定</option>
               <option value="cancelled">キャンセル済</option>
               <option value="refunded">返金完了</option>
             </select>
@@ -689,104 +818,189 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
             <p style={{ color: "var(--ink-muted)" }}>該当する注文はありません。</p>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: "0.9rem" }}>
-              {orders.map((o) => (
-                <div key={o.orderNumber} className="admin-order-card">
-                  <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "0.5rem" }}>
-                    <div>
-                      <strong className="mono" style={{ fontSize: "14.5px" }}>{o.orderNumber}</strong>
-                      <span className="ec-badge" style={{ marginLeft: "0.5rem" }}>{o.statusLabel}</span>
-                      <div style={{ fontSize: "12px", color: "var(--ink-muted)", marginTop: "0.2rem" }}>
-                        {formatJapaneseDateTime(o.createdAt)} ／ {o.customerName} 様（{o.customerEmail}）／ {o.paymentMethodLabel}
+              {orders.map((o) => {
+                const refundableRemaining = Math.max(0, o.total - (o.refundedAmount || 0));
+                return (
+                  <div key={o.orderNumber} className="admin-order-card">
+                    <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "0.5rem" }}>
+                      <div>
+                        <strong className="mono" style={{ fontSize: "14.5px" }}>{o.orderNumber}</strong>
+                        <span className="ec-badge" style={{ marginLeft: "0.5rem" }}>{o.statusLabel}</span>
+                        <span className="ec-badge mono" style={{ marginLeft: "0.35rem" }}>決済: {o.paymentStatus}</span>
+                        <div style={{ fontSize: "12px", color: "var(--ink-muted)", marginTop: "0.2rem" }}>
+                          {formatJapaneseDateTime(o.createdAt)} ／ {o.customerName} 様（{o.customerEmail}）／ {o.paymentMethodLabel}
+                        </div>
+                        <div style={{ fontSize: "12px", color: "var(--ink-secondary)" }}>
+                          お届け先：{o.shippingAddress}
+                          {o.trackingNumber && <> ／ 伝票番号：<strong className="mono">{o.trackingNumber}</strong></>}
+                        </div>
                       </div>
-                      <div style={{ fontSize: "12px", color: "var(--ink-secondary)" }}>
-                        お届け先：{o.shippingAddress}
-                        {o.trackingNumber && <> ／ 伝票番号：<strong className="mono">{o.trackingNumber}</strong></>}
+                      <div style={{ textAlign: "right" }}>
+                        <strong className="mono" style={{ fontSize: "16px" }}>{formatYen(o.total)}</strong>
+                        {o.refundedAmount > 0 && (
+                          <div className="mono" style={{ fontSize: "11.5px", color: "#b12704" }}>
+                            返金済：{formatYen(o.refundedAmount)}
+                          </div>
+                        )}
+                        <div style={{ fontSize: "11.5px", color: "var(--ink-muted)" }}>
+                          送信メール {o.emailCount}通 ／ 決済ログ {o.transactions.length}件
+                        </div>
                       </div>
                     </div>
-                    <div style={{ textAlign: "right" }}>
-                      <strong className="mono" style={{ fontSize: "16px" }}>{formatYen(o.total)}</strong>
-                      <div style={{ fontSize: "11.5px", color: "var(--ink-muted)" }}>
-                        送信メール {o.emailCount}通 ／ 決済ログ {o.transactions.length}件
-                      </div>
+
+                    <div style={{ fontSize: "12px", marginTop: "0.45rem", color: "var(--ink-secondary)" }}>
+                      商品：{o.items.map((i) => `${i.name} ×${i.quantity}`).join("、")}
                     </div>
-                  </div>
 
-                  <div style={{ fontSize: "12px", marginTop: "0.45rem", color: "var(--ink-secondary)" }}>
-                    商品：{o.items.map((i) => `${i.name} ×${i.quantity}`).join("、")}
-                  </div>
-
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem", marginTop: "0.75rem", alignItems: "center" }}>
-                    {o.status.startsWith("awaiting_") && (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={busyKey === `${o.orderNumber}:confirm_payment`}
-                        onClick={() => runOrderAction(o.orderNumber, "confirm_payment")}
-                      >
-                        入金確認＆通知メール送信
-                      </button>
-                    )}
-                    {o.status === "paid" && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={busyKey === `${o.orderNumber}:start_preparing`}
-                        onClick={() => runOrderAction(o.orderNumber, "start_preparing")}
-                      >
-                        検品・梱包開始
-                      </button>
-                    )}
-                    {(o.status === "paid" || o.status === "preparing") && (
-                      <>
-                        <input
-                          type="text"
-                          className="toolbar-input mono"
-                          style={{ width: "175px", padding: "0.3rem 0.5rem", fontSize: "12px" }}
-                          placeholder="伝票番号(空欄で自動採番)"
-                          value={trackingDrafts[o.orderNumber] || ""}
-                          onChange={(e) => setTrackingDrafts((prev) => ({ ...prev, [o.orderNumber]: e.target.value }))}
-                        />
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem", marginTop: "0.75rem", alignItems: "center" }}>
+                      {o.status.startsWith("awaiting_") && (
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={busyKey === `${o.orderNumber}:ship`}
-                          onClick={() => runOrderAction(o.orderNumber, "ship")}
+                          disabled={busyKey === `${o.orderNumber}:confirm_payment`}
+                          onClick={() => runOrderAction(o.orderNumber, "confirm_payment")}
                         >
-                          発送完了＆追跡メール送信
+                          入金確認＆通知メール送信
                         </button>
-                      </>
-                    )}
-                    {o.status === "shipped" && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={busyKey === `${o.orderNumber}:deliver`}
-                        onClick={() => runOrderAction(o.orderNumber, "deliver")}
+                      )}
+                      {o.status === "paid" && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={busyKey === `${o.orderNumber}:start_preparing`}
+                          onClick={() => runOrderAction(o.orderNumber, "start_preparing")}
+                        >
+                          検品・梱包開始
+                        </button>
+                      )}
+                      {(o.status === "paid" || o.status === "preparing") && (
+                        <>
+                          <input
+                            type="text"
+                            className="toolbar-input mono"
+                            style={{ width: "175px", padding: "0.3rem 0.5rem", fontSize: "12px" }}
+                            placeholder="伝票番号(空欄で自動採番)"
+                            value={trackingDrafts[o.orderNumber] || ""}
+                            onChange={(e) => setTrackingDrafts((prev) => ({ ...prev, [o.orderNumber]: e.target.value }))}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={busyKey === `${o.orderNumber}:ship`}
+                            onClick={() => runOrderAction(o.orderNumber, "ship")}
+                          >
+                            発送完了＆追跡メール送信
+                          </button>
+                        </>
+                      )}
+                      {o.status === "shipped" && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={busyKey === `${o.orderNumber}:deliver`}
+                          onClick={() => runOrderAction(o.orderNumber, "deliver")}
+                        >
+                          配達完了にする
+                        </button>
+                      )}
+                      {o.status !== "cancelled" && o.status !== "refunded" && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ color: "#b12704" }}
+                          disabled={busyKey === `${o.orderNumber}:cancel`}
+                          onClick={() => runOrderAction(o.orderNumber, "cancel")}
+                        >
+                          キャンセル・在庫戻入・返金
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Partial/Full Refund & Chargeback Controls */}
+                    {refundableRemaining > 0 && o.paymentStatus !== "pending" && o.status !== "cancelled" && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: "0.45rem",
+                          marginTop: "0.6rem",
+                          paddingTop: "0.6rem",
+                          borderTop: "1px dashed var(--border-hairline)",
+                          alignItems: "center",
+                        }}
                       >
-                        配達完了にする
-                      </button>
-                    )}
-                    {o.status !== "cancelled" && o.status !== "refunded" && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        style={{ color: "#b12704" }}
-                        disabled={busyKey === `${o.orderNumber}:cancel`}
-                        onClick={() => runOrderAction(o.orderNumber, "cancel")}
-                      >
-                        キャンセル・在庫戻入・返金
-                      </button>
+                        <input
+                          type="number"
+                          min={1}
+                          max={refundableRemaining}
+                          className="toolbar-input mono"
+                          style={{ width: "110px", padding: "0.25rem 0.45rem", fontSize: "12px" }}
+                          placeholder={`上限 ¥${refundableRemaining}`}
+                          value={refundAmountDrafts[o.orderNumber] ?? String(refundableRemaining)}
+                          onChange={(e) => setRefundAmountDrafts((p) => ({ ...p, [o.orderNumber]: e.target.value }))}
+                        />
+                        <input
+                          type="text"
+                          className="toolbar-input"
+                          style={{ width: "210px", padding: "0.25rem 0.45rem", fontSize: "12px" }}
+                          placeholder="返金理由（メール通知へ記載）"
+                          value={refundReasonDrafts[o.orderNumber] || ""}
+                          onChange={(e) => setRefundReasonDrafts((p) => ({ ...p, [o.orderNumber]: e.target.value }))}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={busyKey === `${o.orderNumber}:refund`}
+                          onClick={() => handleManualRefund(o)}
+                        >
+                          一部/全額返金＆通知送信
+                        </button>
+                        {isSuperAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ color: "#b12704" }}
+                              disabled={Boolean(busyKey)}
+                              onClick={() => handleChargebackAction(o.orderNumber, "disputed")}
+                            >
+                              CB係争登録
+                            </button>
+                            {o.status === "chargeback_disputed" && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ color: "#b12704" }}
+                                  disabled={Boolean(busyKey)}
+                                  onClick={() => handleChargebackAction(o.orderNumber, "lost")}
+                                >
+                                  CB敗訴確定
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  disabled={Boolean(busyKey)}
+                                  onClick={() => handleChargebackAction(o.orderNumber, "won")}
+                                >
+                                  CB勝訴復帰
+                                </button>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
                     )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
       )}
 
       {/* TAB 3: WMS INVENTORY & LEDGER */}
-      {tab === "inventory" && (
+      {tab === "inventory" && canOps && (
         <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
           <div className="ec-panel">
             <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "0.6rem", marginBottom: "0.85rem" }}>
@@ -805,7 +1019,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
                   <tr>
                     <th>型番 / ブランド</th>
                     <th>商品名</th>
-                    <th>税込価格</th>
+                    <th>税込価格{!isSuperAdmin ? "（閲覧のみ）" : ""}</th>
                     <th>現在庫</th>
                     <th>販売累計</th>
                     <th>クイック入庫 / 棚卸調整</th>
@@ -820,6 +1034,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
                         <input
                           type="number"
                           className="mono"
+                          disabled={!isSuperAdmin}
                           style={{ width: "84px", padding: "0.25rem 0.4rem", border: "1px solid var(--border-strong)" }}
                           value={priceDrafts[p.id] ?? String(p.price)}
                           onChange={(e) => setPriceDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))}
@@ -889,7 +1104,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
       )}
 
       {/* TAB 4: RMA RETURNS / WARRANTY */}
-      {tab === "returns" && (
+      {tab === "returns" && canOps && (
         <div className="ec-panel">
           <h2 style={{ margin: "0 0 0.9rem", fontSize: "16px" }}>返品・交換・1年間国内店舗保証 管理（RMA）</h2>
           {returnsList.length === 0 ? (
@@ -941,7 +1156,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
       )}
 
       {/* TAB 5: EMAIL OUTBOX LOG & RESEND */}
-      {tab === "emails" && (
+      {tab === "emails" && canOps && (
         <div className="ec-panel">
           <h2 style={{ margin: "0 0 0.85rem", fontSize: "16px" }}>公式トランザクションメール配信ログ・再送管理</h2>
           <div className="table-wrapper">
@@ -982,7 +1197,7 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
       )}
 
       {/* TAB 6: COMPLIANCE, OFFICIAL BOARD REPLIES & INQUIRIES */}
-      {tab === "compliance" && compliance && (
+      {tab === "compliance" && canCompliance && compliance && (
         <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
           <div className="ec-panel">
             <h2 style={{ margin: "0 0 0.85rem", fontSize: "16px" }}>社外掲示板 公式回答・モデレーション</h2>
@@ -1118,29 +1333,103 @@ export function AdminPage({ onNavigate, onInventoryOrOrderChanged }: AdminPagePr
         </div>
       )}
 
-      {/* TAB 7: IMMUTABLE SECURITY AUDIT LOGS */}
-      {tab === "audit" && (
-        <div className="ec-panel">
-          <h2 style={{ margin: "0 0 0.85rem", fontSize: "16px" }}>セキュリティ・業務操作 監査ログ（audit_logs）</h2>
-          <div className="table-wrapper">
-            <table className="data-table" style={{ fontSize: "12px" }}>
-              <thead>
-                <tr><th>日時</th><th>実行者</th><th>区分</th><th>アクション</th><th>対象</th><th>IP</th><th>詳細</th></tr>
-              </thead>
-              <tbody>
-                {auditLogs.map((log) => (
-                  <tr key={log.id}>
-                    <td className="mono">{formatJapaneseDateTime(log.created_at)}</td>
-                    <td>{log.actor}</td>
-                    <td className="mono">{log.actor_type}</td>
-                    <td className="mono">{log.action}</td>
-                    <td className="mono">{log.resource_type}{log.resource_id ? `:${log.resource_id}` : ""}</td>
-                    <td className="mono">{log.ip_address || "-"}</td>
-                    <td style={{ maxWidth: "280px", wordBreak: "break-word" }}>{log.detail || ""}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      {/* TAB 7: IMMUTABLE SECURITY AUDIT LOGS, DR BACKUP & TEST DATA ISOLATION */}
+      {tab === "audit" && isSuperAdmin && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
+          <div className="admin-two-col">
+            <div className="ec-panel">
+              <h2 style={{ margin: "0 0 0.55rem", fontSize: "15px" }}>D1 バックアップ整合性検証（DR）</h2>
+              <p style={{ margin: "0 0 0.75rem", fontSize: "12.5px", color: "var(--ink-secondary)", lineHeight: 1.65 }}>
+                本番D1データベースの主要テーブル件数およびSHA-256ダイジェストを算出し、Cloudflare D1 Time Travel／論理バックアップとの整合性を検証します。
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busyKey === "backup:verify"}
+                onClick={handleVerifyBackupSnapshot}
+              >
+                {busyKey === "backup:verify" ? "スナップショット検証中..." : "整合性スナップショットを即時検証"}
+              </button>
+              {backupSnapshot && (
+                <div className="info-box" style={{ marginTop: "0.85rem", fontSize: "12px" }}>
+                  <div><strong>検証日時：</strong><span className="mono">{formatJapaneseDateTime(backupSnapshot.generatedAt)}</span></div>
+                  <div><strong>合計レコード数：</strong><span className="mono">{backupSnapshot.totalRows.toLocaleString("ja-JP")} 件</span></div>
+                  <div style={{ wordBreak: "break-all" }}>
+                    <strong>SHA-256：</strong><span className="mono">{backupSnapshot.checksumSha256}</span>
+                  </div>
+                  <div style={{ marginTop: "0.45rem", display: "flex", flexWrap: "wrap", gap: "0.35rem" }}>
+                    {backupSnapshot.tables.map((t) => (
+                      <span key={t.table} className="ec-badge mono" style={{ fontSize: "11px" }}>
+                        {t.table}: {t.rows}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="ec-panel">
+              <h2 style={{ margin: "0 0 0.55rem", fontSize: "15px" }}>テストデータ分離・一括パージ（is_test = 1）</h2>
+              <p style={{ margin: "0 0 0.75rem", fontSize: "12.5px", color: "var(--ink-secondary)", lineHeight: 1.65 }}>
+                認可ヘッダー付きテスト注文・テスト投稿は本番データから完全分離されています（KPI・ランキング・公開画面に混入しません）。不要になったテストデータを一括パージできます。
+              </p>
+              {testDataSummary ? (
+                <div className="info-box" style={{ marginBottom: "0.8rem", fontSize: "12px" }}>
+                  <div style={{ marginBottom: "0.35rem" }}>
+                    <strong>分離中テストレコード合計：</strong>
+                    <span className="mono" style={{ fontWeight: 700 }}>{testDataSummary.total} 件</span>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.35rem" }}>
+                    <span className="ec-badge mono">orders: {testDataSummary.counts.orders}</span>
+                    <span className="ec-badge mono">reviews: {testDataSummary.counts.reviews}</span>
+                    <span className="ec-badge mono">inquiries: {testDataSummary.counts.inquiries}</span>
+                    <span className="ec-badge mono">safetyReports: {testDataSummary.counts.safetyReports}</span>
+                    <span className="ec-badge mono">boardPosts: {testDataSummary.counts.boardPosts}</span>
+                    <span className="ec-badge mono">payments: {testDataSummary.counts.paymentTransactions}</span>
+                    <span className="ec-badge mono">returns: {testDataSummary.counts.returnRequests}</span>
+                    <span className="ec-badge mono">emails: {testDataSummary.counts.orderEmails}</span>
+                  </div>
+                </div>
+              ) : (
+                <p style={{ fontSize: "12px", color: "var(--ink-muted)" }}>テストデータ件数を読み込み中...</p>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ color: "#b12704", borderColor: "#f3c5c5" }}
+                disabled={busyKey === "testdata:purge" || !testDataSummary || testDataSummary.total === 0}
+                onClick={handlePurgeTestData}
+              >
+                {busyKey === "testdata:purge" ? "パージ実行中..." : "テストデータを完全削除する"}
+              </button>
+            </div>
+          </div>
+
+          <div className="ec-panel">
+            <h2 style={{ margin: "0 0 0.45rem", fontSize: "16px" }}>セキュリティ・業務操作 監査ログ（audit_logs）</h2>
+            <p style={{ margin: "0 0 0.8rem", fontSize: "12px", color: "var(--ink-muted)" }}>
+              監査ログは個人情報・メールアドレス・電話番号・カード情報・トークンを自動的にサニタイズしたうえで改ざん耐性のある追記形式で記録されます。
+            </p>
+            <div className="table-wrapper">
+              <table className="data-table" style={{ fontSize: "12px" }}>
+                <thead>
+                  <tr><th>日時</th><th>実行者</th><th>区分</th><th>アクション</th><th>対象</th><th>IP（マスク済）</th><th>詳細（PII除去済）</th></tr>
+                </thead>
+                <tbody>
+                  {auditLogs.map((log) => (
+                    <tr key={log.id}>
+                      <td className="mono">{formatJapaneseDateTime(log.created_at)}</td>
+                      <td>{log.actor}</td>
+                      <td className="mono">{log.actor_type}</td>
+                      <td className="mono">{log.action}</td>
+                      <td className="mono">{log.resource_type}{log.resource_id ? `:${log.resource_id}` : ""}</td>
+                      <td className="mono">{log.ip_address || "-"}</td>
+                      <td style={{ maxWidth: "280px", wordBreak: "break-word" }}>{log.detail || ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}

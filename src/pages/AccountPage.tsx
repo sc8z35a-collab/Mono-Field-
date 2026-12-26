@@ -10,10 +10,22 @@ import {
   deleteSavedCheckoutApi,
   exportAccountDataApi,
   fetchAccountOverview,
+  fetchActiveSessionsApi,
+  fetchMcpTokensApi,
+  fetchPrivacyRequestsApi,
+  fetchSavedCheckoutApi,
+  fetchSecurityEmailsApi,
+  isReauthRequiredError,
   revokeMcpAccessTokensApi,
+  revokeMcpTokenByIdApi,
+  revokeOtherSessionsApi,
+  revokeSessionApi,
   saveCheckoutProfileApi,
+  submitPrivacyRequestApi,
+  tokenizePaymentCardApi,
   updateAccountPreferencesApi,
 } from "../lib/api";
+import { reauthenticateWithGoogleFirebase } from "../lib/firebaseAuth";
 import {
   DELIVERY_TIME_SLOTS,
   JAPAN_PREFECTURES,
@@ -37,12 +49,16 @@ import {
 } from "../lib/format";
 import type {
   AccountOverview,
+  ActiveSessionRecord,
   AuthUser,
+  McpTokenRecord,
   OrderRecord,
   PaymentMethod,
+  PrivacyRequestRecord,
   Product,
   ProductVariant,
   SavedCheckoutProfile,
+  SystemEmailRecord,
 } from "../types";
 import { ReceiptView } from "../components/ReceiptView";
 import { Stars } from "../components/Stars";
@@ -55,6 +71,7 @@ interface AccountPageProps {
   onNavigate: (path: string) => void;
   onGoogleLogin: () => void;
   onLogout: () => void;
+  onLogoutAllDevices?: () => void;
   onRefreshAuth?: () => void;
   onSavedCheckoutChanged: (profile: SavedCheckoutProfile | null) => void;
   onToggleWishlist: (productId: string) => Promise<void>;
@@ -77,16 +94,18 @@ function readInitialTab(): AccountTab {
 }
 
 function maskPhone(phone: string): string {
+  if (!phone) return "未登録";
+  if (phone.includes("*")) return phone;
   const digits = phone.replace(/\D/g, "");
-  if (digits.length < 7) return phone || "未登録";
+  if (digits.length < 7) return phone;
   return `${digits.slice(0, 3)}-****-${digits.slice(-4)}`;
 }
 
-function maskCard(card: string): string {
-  const digits = card.replace(/\D/g, "");
-  if (digits.length < 4) return "未登録";
-  const brand = detectClientCardBrand(digits);
-  return `${brand ? `${brand} ` : ""}**** **** **** ${digits.slice(-4)}`;
+function formatSavedCardLabel(p: SavedCheckoutProfile | null | undefined): string {
+  if (!p) return "未登録";
+  if (p.cardMasked) return p.cardMasked;
+  if (p.cardLast4) return `${p.cardBrand ? `${p.cardBrand} ` : ""}•••• •••• •••• ${p.cardLast4}`;
+  return "未登録";
 }
 
 export function AccountPage({
@@ -97,6 +116,7 @@ export function AccountPage({
   onNavigate,
   onGoogleLogin,
   onLogout,
+  onLogoutAllDevices,
   onRefreshAuth,
   onSavedCheckoutChanged,
   onToggleWishlist,
@@ -106,6 +126,11 @@ export function AccountPage({
   const [overview, setOverview] = useState<AccountOverview | null>(null);
   const [loading, setLoading] = useState(Boolean(user));
   const [tab, setTab] = useState<AccountTab>(readInitialTab);
+
+  // Step-up re-authentication state
+  const [reauthVerified, setReauthVerified] = useState(false);
+  const [reauthExpiresAt, setReauthExpiresAt] = useState<string | null>(null);
+  const [reauthBusy, setReauthBusy] = useState(false);
 
   // Wishlist filters & undo
   const [wlQuery, setWlQuery] = useState("");
@@ -121,7 +146,7 @@ export function AccountPage({
   const [orderQuery, setOrderQuery] = useState("");
   const [orderStatusFilter, setOrderStatusFilter] = useState<"all" | "awaiting" | "processing" | "shipped" | "cancelled">("all");
 
-  // Saved checkout profile editor state (CVV is never stored)
+  // Saved checkout profile editor state (tokenized payment vault — raw PAN & CVV NEVER stored!)
   const [editProfileMode, setEditProfileMode] = useState(false);
   const [customerName, setCustomerName] = useState("");
   const [customerKana, setCustomerKana] = useState("");
@@ -133,7 +158,9 @@ export function AccountPage({
   const [addressLine2, setAddressLine2] = useState("");
   const [deliveryTime, setDeliveryTime] = useState<string>(DELIVERY_TIME_SLOTS[0]);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("credit_card");
+  // Temporary tokenization inputs (cleared immediately after vault token issued)
   const [cardNumber, setCardNumber] = useState("");
+  const [cardCscTemp, setCardCscTemp] = useState("");
   const [cardName, setCardName] = useState("");
   const [cardExp, setCardExp] = useState("");
   const [cardInstallments, setCardInstallments] = useState("一括払い");
@@ -157,19 +184,31 @@ export function AccountPage({
   const [newAddrDefault, setNewAddrDefault] = useState(false);
   const [addingAddr, setAddingAddr] = useState(false);
 
-  // Privacy & Data tab state
+  // Privacy, Multi-Device Sessions, DSR & Security Inbox state
   const [prefEmailNotif, setPrefEmailNotif] = useState(true);
   const [prefBrowsingHist, setPrefBrowsingHist] = useState(true);
   const [prefBusy, setPrefBusy] = useState(false);
   const [prefMsg, setPrefMsg] = useState("");
+  const [prefErr, setPrefErr] = useState("");
   const [exportBusy, setExportBusy] = useState(false);
   const [withdrawCheck, setWithdrawCheck] = useState(false);
   const [withdrawConfirmWord, setWithdrawConfirmWord] = useState("");
   const [withdrawBusy, setWithdrawBusy] = useState(false);
   const [withdrawErr, setWithdrawErr] = useState("");
 
-  // Personal MCP Bearer token state
+  const [activeSessions, setActiveSessions] = useState<ActiveSessionRecord[]>([]);
+  const [sessionBusy, setSessionBusy] = useState(false);
+  const [privacyRequests, setPrivacyRequests] = useState<PrivacyRequestRecord[]>([]);
+  const [securityEmails, setSecurityEmails] = useState<SystemEmailRecord[]>([]);
+  const [dsrType, setDsrType] = useState<"disclosure" | "correction" | "deletion" | "suspension" | "password_auth_help">("disclosure");
+  const [dsrOrderNo, setDsrOrderNo] = useState("");
+  const [dsrDetails, setDsrDetails] = useState("");
+  const [dsrBusy, setDsrBusy] = useState(false);
+
+  // Personal MCP Bearer token state (with read / read,write scope separation)
   const [mcpTokenLabel, setMcpTokenLabel] = useState("Muse / MCP Client");
+  const [mcpTokenScope, setMcpTokenScope] = useState<"read" | "read,write">("read");
+  const [mcpTokensList, setMcpTokensList] = useState<McpTokenRecord[]>([]);
   const [issuedMcpToken, setIssuedMcpToken] = useState("");
   const [mcpTokenMsg, setMcpTokenMsg] = useState("");
   const [mcpTokenErr, setMcpTokenErr] = useState("");
@@ -188,6 +227,28 @@ export function AccountPage({
   };
 
   const populateForm = (p: SavedCheckoutProfile | null, fallbackUser: AuthUser) => {
+    if (p && p.locked !== false) {
+      // Keep editor empty while locked so masked values are never mistakenly submitted
+      setCustomerName("");
+      setCustomerKana("");
+      setCustomerEmail(fallbackUser.email || "");
+      setCustomerPhone("");
+      setPostalCode("");
+      setPrefecture(p.prefecture || "東京都");
+      setAddressLine1("");
+      setAddressLine2("");
+      setDeliveryTime(p.deliveryTime || DELIVERY_TIME_SLOTS[0]);
+      setPaymentMethod(p.paymentMethod || "credit_card");
+      setCardNumber("");
+      setCardCscTemp("");
+      setCardName("");
+      setCardExp(p.cardExp || "");
+      setCardInstallments(p.cardInstallments || "一括払い");
+      setPaypayPhone("");
+      setKonbiniStore(p.konbiniStore || KONBINI_STORES[0]);
+      setProfileDirty(false);
+      return;
+    }
     setCustomerName(p?.customerName || fallbackUser.name || "");
     setCustomerKana(p?.customerKana || "");
     setCustomerEmail(p?.customerEmail || fallbackUser.email || "");
@@ -198,7 +259,8 @@ export function AccountPage({
     setAddressLine2(p?.addressLine2 || "");
     setDeliveryTime(p?.deliveryTime || DELIVERY_TIME_SLOTS[0]);
     setPaymentMethod(p?.paymentMethod || "credit_card");
-    setCardNumber(p?.cardNumber ? formatCardNumberDisplay(p.cardNumber) : "");
+    setCardNumber("");
+    setCardCscTemp("");
     setCardName(p?.cardName || "");
     setCardExp(p?.cardExp || "");
     setCardInstallments(p?.cardInstallments || "一括払い");
@@ -207,9 +269,29 @@ export function AccountPage({
     setProfileDirty(false);
   };
 
+  const loadSecurityPanels = async () => {
+    if (!user) return;
+    const [sess, dsrs, secMails, tokens] = await Promise.all([
+      fetchActiveSessionsApi().catch(() => []),
+      fetchPrivacyRequestsApi().catch(() => []),
+      fetchSecurityEmailsApi().catch(() => []),
+      fetchMcpTokensApi().catch(() => []),
+    ]);
+    setActiveSessions(sess);
+    setPrivacyRequests(dsrs);
+    setSecurityEmails(secMails);
+    setMcpTokensList(tokens);
+  };
+
   const loadOverview = async () => {
     if (!user) {
       setOverview(null);
+      setReauthVerified(false);
+      setReauthExpiresAt(null);
+      setActiveSessions([]);
+      setPrivacyRequests([]);
+      setSecurityEmails([]);
+      setMcpTokensList([]);
       setLoading(false);
       return;
     }
@@ -217,10 +299,13 @@ export function AccountPage({
     try {
       const data = await fetchAccountOverview();
       setOverview(data);
+      setReauthVerified(Boolean(data.session?.reauthVerified));
+      setReauthExpiresAt(data.session?.reauthExpiresAt || null);
       populateForm(data.savedCheckout, user);
       setPrefEmailNotif(data.user.preferences?.emailNotifications !== false);
       setPrefBrowsingHist(data.user.preferences?.browsingHistoryEnabled !== false);
       onSavedCheckoutChanged(data.savedCheckout);
+      await loadSecurityPanels();
     } catch {
       // handled silently
     } finally {
@@ -231,6 +316,46 @@ export function AccountPage({
   useEffect(() => {
     loadOverview();
   }, [user]);
+
+  const ensureStepUpReauth = async (): Promise<boolean> => {
+    if (reauthVerified) return true;
+    setReauthBusy(true);
+    try {
+      const res = await reauthenticateWithGoogleFirebase();
+      if (!res.ok) {
+        setSaveError(res.error || "Google再認証に失敗しました。");
+        setPrefErr(res.error || "Google再認証に失敗しました。");
+        return false;
+      }
+      setReauthVerified(true);
+      setReauthExpiresAt(res.reauthExpiresAt || null);
+      await loadOverview();
+      return true;
+    } finally {
+      setReauthBusy(false);
+    }
+  };
+
+  const handleUnlockAndEditProfile = async () => {
+    setSaveError("");
+    setSaveMessage("");
+    const ok = await ensureStepUpReauth();
+    if (!ok || !user) return;
+    try {
+      const revealed = await fetchSavedCheckoutApi(true);
+      populateForm(revealed, user);
+      onSavedCheckoutChanged(revealed);
+      setEditProfileMode(true);
+      setSaveMessage("Google再認証を確認しました（10分間有効）。保存済みの個人・決済設定を確認・編集できます。");
+    } catch (err) {
+      if (isReauthRequiredError(err)) {
+        setReauthVerified(false);
+        setSaveError(err.message);
+      } else {
+        setSaveError(err instanceof Error ? err.message : "保存情報の読み込みに失敗しました。");
+      }
+    }
+  };
 
   const handleRemoveWishlist = async (p: Product) => {
     await onToggleWishlist(p.id);
@@ -329,23 +454,26 @@ export function AccountPage({
         return;
       }
     }
-    if (paymentMethod === "credit_card" && cardNumber.trim()) {
+    const registeringNewCard = paymentMethod === "credit_card" && cardNumber.trim().length > 0;
+    if (registeringNewCard) {
       const digits = cardNumber.replace(/\D/g, "");
       const meta = getClientCardMeta(digits);
       if (!meta.expectedLengths.includes(digits.length) || !isValidClientLuhn(digits)) {
         setSaveError("クレジットカード番号の桁数またはチェックディジットが正しくありません。");
         return;
       }
-      if (cardName.trim() && !isValidClientCardholder(cardName)) {
+      if (!isValidClientCardholder(cardName)) {
         setSaveError("カード名義人は半角英字または全角カタカナで入力してください。");
         return;
       }
-      if (cardExp.trim()) {
-        const expErr = validateClientCardExpiry(cardExp);
-        if (expErr) {
-          setSaveError(expErr);
-          return;
-        }
+      const expErr = validateClientCardExpiry(cardExp);
+      if (expErr) {
+        setSaveError(expErr);
+        return;
+      }
+      if (!new RegExp(`^\\d{${meta.cscLength}}$`).test(cardCscTemp.trim())) {
+        setSaveError(`新しいカードのトークン発行確認にはセキュリティコード（${meta.cscLength}桁・非保存）の入力が必要です。`);
+        return;
       }
     }
     if (paymentMethod === "paypay" && paypayPhone.trim() && !isValidClientMobilePhone(paypayPhone)) {
@@ -355,6 +483,18 @@ export function AccountPage({
 
     setSavingProfile(true);
     try {
+      let vaultedPaymentToken: string | undefined;
+      if (registeringNewCard) {
+        const tok = await tokenizePaymentCardApi({
+          cardNumber,
+          cardName,
+          cardExp,
+          cardCsc: cardCscTemp,
+          vault: true,
+        });
+        vaultedPaymentToken = tok.paymentToken;
+      }
+
       const res = await saveCheckoutProfileApi({
         customerName,
         customerKana,
@@ -366,20 +506,27 @@ export function AccountPage({
         addressLine2,
         deliveryTime,
         paymentMethod,
-        cardNumber,
+        paymentToken: vaultedPaymentToken,
         cardName,
         cardExp,
         cardInstallments,
         paypayPhone,
         konbiniStore,
       });
+      setCardNumber("");
+      setCardCscTemp("");
       setSaveMessage(res.message);
       setProfileDirty(false);
       setEditProfileMode(false);
       onSavedCheckoutChanged(res.savedCheckout);
       setOverview((prev) => (prev ? { ...prev, savedCheckout: res.savedCheckout } : prev));
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "保存に失敗しました。");
+      if (isReauthRequiredError(err)) {
+        setReauthVerified(false);
+        setSaveError("再認証の有効期限（10分）が切れました。再度Google再認証を行ってください。");
+      } else {
+        setSaveError(err instanceof Error ? err.message : "保存に失敗しました。");
+      }
     } finally {
       setSavingProfile(false);
     }
@@ -388,12 +535,14 @@ export function AccountPage({
   const handleScopedDeleteSavedProfile = async (scope: "address" | "payment" | "all") => {
     const labelMap = {
       address: "保存済みのお届け先住所情報",
-      payment: "保存済みのお支払い・カード情報",
+      payment: "保存済みのお支払い・決済トークン情報",
       all: "保存済みのお届け先およびお支払い情報すべて",
     };
     if (!window.confirm(`${labelMap[scope]}をサーバーから削除しますか？`)) return;
     setSaveMessage("");
     setSaveError("");
+    const ok = await ensureStepUpReauth();
+    if (!ok) return;
     try {
       await deleteSavedCheckoutApi(scope);
       await loadOverview();
@@ -419,6 +568,8 @@ export function AccountPage({
       setSaveError("追加住所の電話番号形式が正しくありません。");
       return;
     }
+    const ok = await ensureStepUpReauth();
+    if (!ok) return;
     setAddingAddr(true);
     try {
       const res = await addSavedAddressApi({
@@ -451,6 +602,8 @@ export function AccountPage({
 
   const handleDeleteAddress = async (id: string) => {
     if (!window.confirm("この登録住所を削除しますか？")) return;
+    const ok = await ensureStepUpReauth();
+    if (!ok) return;
     try {
       await deleteSavedAddressApi(id);
       setOverview((prev) =>
@@ -465,6 +618,7 @@ export function AccountPage({
   const handleSavePreferences = async (nextEmail: boolean, nextHist: boolean) => {
     setPrefBusy(true);
     setPrefMsg("");
+    setPrefErr("");
     try {
       const res = await updateAccountPreferencesApi({
         emailNotifications: nextEmail,
@@ -475,15 +629,78 @@ export function AccountPage({
       setPrefMsg(res.message);
       onRefreshAuth?.();
     } catch (err) {
-      setPrefMsg(err instanceof Error ? err.message : "設定の保存に失敗しました。");
+      setPrefErr(err instanceof Error ? err.message : "設定の保存に失敗しました。");
     } finally {
       setPrefBusy(false);
     }
   };
 
-  const handleExportData = async () => {
-    setExportBusy(true);
+  const handleRevokeSession = async (sessionId: string) => {
+    setSessionBusy(true);
     setPrefMsg("");
+    setPrefErr("");
+    try {
+      await revokeSessionApi(sessionId);
+      setActiveSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setPrefMsg("指定した端末のセッションを失効しました。");
+    } catch (err) {
+      setPrefErr(err instanceof Error ? err.message : "セッション失効に失敗しました。");
+    } finally {
+      setSessionBusy(false);
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    if (!window.confirm("現在の端末以外のすべてのログインセッションをログアウトしますか？")) return;
+    setSessionBusy(true);
+    setPrefMsg("");
+    setPrefErr("");
+    try {
+      const res = await revokeOtherSessionsApi();
+      setPrefMsg(res.message);
+      await loadSecurityPanels();
+    } catch (err) {
+      setPrefErr(err instanceof Error ? err.message : "他端末ログアウトに失敗しました。");
+    } finally {
+      setSessionBusy(false);
+    }
+  };
+
+  const handleSubmitDsr = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setPrefMsg("");
+    setPrefErr("");
+    if (dsrDetails.trim().length < 10) {
+      setPrefErr("ご請求内容は10文字以上で具体的にご記入ください。");
+      return;
+    }
+    setDsrBusy(true);
+    try {
+      const res = await submitPrivacyRequestApi({
+        requestType: dsrType,
+        requesterName: user.name,
+        requesterEmail: user.email,
+        orderNumber: dsrOrderNo.trim() || undefined,
+        details: dsrDetails.trim(),
+      });
+      setDsrOrderNo("");
+      setDsrDetails("");
+      setPrefMsg(`${res.message}（受付番号：${res.requestNumber}）`);
+      await loadSecurityPanels();
+    } catch (err) {
+      setPrefErr(err instanceof Error ? err.message : "開示・削除請求の送信に失敗しました。");
+    } finally {
+      setDsrBusy(false);
+    }
+  };
+
+  const handleExportData = async () => {
+    setPrefMsg("");
+    setPrefErr("");
+    const ok = await ensureStepUpReauth();
+    if (!ok) return;
+    setExportBusy(true);
     try {
       const data = await exportAccountDataApi();
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
@@ -495,9 +712,9 @@ export function AccountPage({
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setPrefMsg("アカウントデータのJSONエクスポートをダウンロードしました。");
+      setPrefMsg("Google再認証を確認し、保有データのJSONエクスポートをダウンロードしました。");
     } catch (err) {
-      setPrefMsg(err instanceof Error ? err.message : "エクスポートに失敗しました。");
+      setPrefErr(err instanceof Error ? err.message : "エクスポートに失敗しました。");
     } finally {
       setExportBusy(false);
     }
@@ -508,6 +725,11 @@ export function AccountPage({
     setWithdrawErr("");
     if (!withdrawCheck || withdrawConfirmWord.trim() !== "退会する") {
       setWithdrawErr("確認チェックを入れ、確認欄に「退会する」と入力してください。");
+      return;
+    }
+    const ok = await ensureStepUpReauth();
+    if (!ok) {
+      setWithdrawErr("退会・Google連携解除の実行にはGoogleアカウント再認証が必要です。");
       return;
     }
     setWithdrawBusy(true);
@@ -523,17 +745,45 @@ export function AccountPage({
 
   const handleIssueMcpToken = async (e: FormEvent) => {
     e.preventDefault();
-    setMcpTokenBusy(true);
     setMcpTokenMsg("");
     setMcpTokenErr("");
+    if (mcpTokenScope === "read,write") {
+      const ok = await ensureStepUpReauth();
+      if (!ok) {
+        setMcpTokenErr("書き込み権限（read,write）付きMCPトークンの発行にはGoogle再認証が必要です。");
+        return;
+      }
+    }
+    setMcpTokenBusy(true);
     try {
-      const res = await createMcpAccessTokenApi(mcpTokenLabel.trim() || "MCP Client");
+      const res = await createMcpAccessTokenApi(mcpTokenLabel.trim() || "MCP Client", mcpTokenScope);
       setIssuedMcpToken(res.token);
       setMcpTokenMsg(
-        `個人用 MCP Bearer トークンを発行しました（発行日時：${formatJapaneseDateTime(res.createdAt)}）。この画面を閉じると再表示できないため、必ず安全な場所へ控えてください。`
+        `個人用 MCP Bearer トークン（権限：${res.scopes.join(", ")} ／ 有効期限：${formatJapaneseDate(res.expiresAt)}）を発行しました。この画面を閉じると再表示できないため必ず控えてください。`
       );
+      await loadSecurityPanels();
     } catch (err) {
-      setMcpTokenErr(err instanceof Error ? err.message : "トークンの発行に失敗しました。");
+      if (isReauthRequiredError(err)) {
+        setReauthVerified(false);
+        setMcpTokenErr(err.message);
+      } else {
+        setMcpTokenErr(err instanceof Error ? err.message : "トークンの発行に失敗しました。");
+      }
+    } finally {
+      setMcpTokenBusy(false);
+    }
+  };
+
+  const handleRevokeSingleMcpToken = async (tokenId: string) => {
+    if (!window.confirm("このMCPトークンを直ちに失効しますか？")) return;
+    setMcpTokenBusy(true);
+    setMcpTokenErr("");
+    try {
+      await revokeMcpTokenByIdApi(tokenId);
+      setMcpTokenMsg("選択したMCPトークンを失効しました。");
+      await loadSecurityPanels();
+    } catch (err) {
+      setMcpTokenErr(err instanceof Error ? err.message : "トークン失効に失敗しました。");
     } finally {
       setMcpTokenBusy(false);
     }
@@ -548,6 +798,7 @@ export function AccountPage({
       await revokeMcpAccessTokensApi();
       setIssuedMcpToken("");
       setMcpTokenMsg("発行済みの個人用 MCP トークンをすべて失効しました。");
+      await loadSecurityPanels();
     } catch (err) {
       setMcpTokenErr(err instanceof Error ? err.message : "失効処理に失敗しました。");
     } finally {
@@ -654,7 +905,8 @@ export function AccountPage({
   const standaloneUrl =
     typeof window !== "undefined" ? window.location.href : "https://mono-field.pages.dev/account";
   const savedCardDigits = cardNumber.replace(/\D/g, "");
-  const hasSavedProfile = Boolean(overview?.savedCheckout?.customerName || overview?.savedCheckout?.postalCode);
+  const savedCardMeta = getClientCardMeta(cardNumber);
+  const hasSavedProfile = Boolean(overview?.savedCheckout?.customerName || overview?.savedCheckout?.postalCode || overview?.savedCheckout?.hasPaymentToken);
 
   return (
     <div className="container" style={{ paddingBottom: "4.5rem" }}>
@@ -1313,13 +1565,18 @@ export function AccountPage({
                   <div className="checkout-card">
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1rem" }}>
                       <div>
-                        <div className="eyebrow">SAVED CHECKOUT PROFILE</div>
+                        <div className="eyebrow">SAVED CHECKOUT PROFILE &amp; TOKENIZED PAYMENT</div>
                         <h2 style={{ margin: "0.2rem 0 0", fontSize: "18px", borderBottom: "none", paddingBottom: 0 }}>
-                          標準のお届け先・お支払い情報
+                          標準のお届け先・決済トークン設定
                         </h2>
                         <div style={{ marginTop: "0.35rem", display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
                           <span className={`ec-badge ${hasSavedProfile ? "ok" : "neutral"}`}>
-                            {hasSavedProfile ? "登録済み（チェックアウト自動入力可）" : "未登録"}
+                            {hasSavedProfile ? "登録済み" : "未登録"}
+                          </span>
+                          <span className={`ec-badge ${reauthVerified ? "ok" : "neutral"}`}>
+                            {reauthVerified
+                              ? `Google再認証済${reauthExpiresAt ? `（${formatJapaneseDateTime(reauthExpiresAt)}まで有効）` : ""}`
+                              : "保護ロック中（表示・編集にはGoogle再認証が必要）"}
                           </span>
                           {overview?.savedCheckout?.updatedAt && (
                             <span className="mono" style={{ fontSize: "11.5px", color: "var(--ink-muted)" }}>
@@ -1330,8 +1587,18 @@ export function AccountPage({
                       </div>
                       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
                         {!editProfileMode ? (
-                          <button type="button" className="btn btn-primary btn-sm" onClick={() => setEditProfileMode(true)}>
-                            登録情報を編集・確認する
+                          <button
+                            type="button"
+                            id="account-reauth-edit-btn"
+                            className="btn btn-primary btn-sm"
+                            disabled={reauthBusy}
+                            onClick={handleUnlockAndEditProfile}
+                          >
+                            {reauthBusy
+                              ? "Google再認証中..."
+                              : reauthVerified
+                                ? "登録情報を確認・編集する"
+                                : "Google再認証して表示・編集する"}
                           </button>
                         ) : (
                           <button
@@ -1364,39 +1631,41 @@ export function AccountPage({
                     {!editProfileMode ? (
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "1rem" }}>
                         <div className="bank-info-box">
-                          <div style={{ fontWeight: 700, marginBottom: "0.45rem" }}>保存済みお届け先（マスク表示）</div>
+                          <div style={{ fontWeight: 700, marginBottom: "0.45rem" }}>保存済みお届け先（マスク保護表示）</div>
                           <dl>
                             <dt>お名前</dt>
-                            <dd>{customerName || "未登録"}</dd>
+                            <dd>{overview?.savedCheckout?.customerName || "未登録"}</dd>
                             <dt>電話番号</dt>
-                            <dd className="mono">{maskPhone(customerPhone)}</dd>
+                            <dd className="mono">{maskPhone(overview?.savedCheckout?.customerPhone || "")}</dd>
                             <dt>ご住所</dt>
                             <dd>
-                              {postalCode ? `〒${postalCode} ${prefecture} ${addressLine1}` : "未登録"}
+                              {overview?.savedCheckout?.postalCode
+                                ? `〒${overview.savedCheckout.postalCode} ${overview.savedCheckout.prefecture} ${overview.savedCheckout.addressLine1}`
+                                : "未登録"}
                             </dd>
                             <dt>配送時間帯</dt>
-                            <dd>{deliveryTime}</dd>
+                            <dd>{overview?.savedCheckout?.deliveryTime || DELIVERY_TIME_SLOTS[0]}</dd>
                           </dl>
                         </div>
                         <div className="bank-info-box">
-                          <div style={{ fontWeight: 700, marginBottom: "0.45rem" }}>保存済みお支払い方法</div>
+                          <div style={{ fontWeight: 700, marginBottom: "0.45rem" }}>保存済み決済方法（トークン方式）</div>
                           <dl>
                             <dt>優先方法</dt>
                             <dd>
                               {paymentMethod === "credit_card"
-                                ? "クレジットカード"
+                                ? "クレジットカード（決済代行トークン）"
                                 : paymentMethod === "paypay"
                                   ? "PayPay"
                                   : paymentMethod === "bank_transfer"
                                     ? "銀行振込（三菱UFJ）"
                                     : "コンビニ支払い"}
                             </dd>
-                            <dt>カード番号</dt>
-                            <dd className="mono">{maskCard(cardNumber)}</dd>
+                            <dt>登録カード</dt>
+                            <dd className="mono">{formatSavedCardLabel(overview?.savedCheckout)}</dd>
                             <dt>有効期限</dt>
-                            <dd className="mono">{cardExp || "未登録"}</dd>
-                            <dt>CVV保存</dt>
-                            <dd>保存しません（PCI DSS準拠）</dd>
+                            <dd className="mono">{overview?.savedCheckout?.cardExp || "未登録"}</dd>
+                            <dt>カード番号・CVV</dt>
+                            <dd>自社DB完全非保持（トークン＋下4桁参照のみ）</dd>
                           </dl>
                         </div>
                       </div>
@@ -1404,7 +1673,7 @@ export function AccountPage({
                       <form onSubmit={handleSaveCheckoutProfile} onChange={() => setProfileDirty(true)}>
                         {profileDirty && (
                           <div className="alert-box" style={{ marginBottom: "0.9rem", fontSize: "12.5px" }}>
-                            未保存の変更があります。内容をご確認のうえ「お届け先・決済情報を保存する」を押してください。
+                            未保存の変更があります。内容をご確認のうえ「お届け先・決済トークンを保存する」を押してください。
                           </div>
                         )}
                         <h3 style={{ fontSize: "14px", margin: "1rem 0 0.75rem" }}>お届け先情報</h3>
@@ -1467,7 +1736,7 @@ export function AccountPage({
                           </div>
                         </div>
 
-                        <h3 style={{ fontSize: "14px", margin: "1.5rem 0 0.75rem" }}>お支払い情報（任意保存）</h3>
+                        <h3 style={{ fontSize: "14px", margin: "1.5rem 0 0.75rem" }}>お支払い情報（決済代行トークン方式・任意保存）</h3>
                         <div className="form-grid">
                           <div className="field field-full">
                             <label htmlFor="sv-method">優先お支払い方法</label>
@@ -1476,7 +1745,7 @@ export function AccountPage({
                               value={paymentMethod}
                               onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
                             >
-                              <option value="credit_card">クレジットカード決済</option>
+                              <option value="credit_card">クレジットカード決済（トークン方式）</option>
                               <option value="paypay">PayPay（オンライン決済）</option>
                               <option value="bank_transfer">銀行振込（前払い）</option>
                               <option value="konbini">コンビニ支払い（前払い）</option>
@@ -1485,9 +1754,18 @@ export function AccountPage({
 
                           {paymentMethod === "credit_card" && (
                             <>
+                              {overview?.savedCheckout?.hasPaymentToken && (
+                                <div className="field field-full">
+                                  <div className="bank-info-box" style={{ fontSize: "12.5px" }}>
+                                    現在の登録カードトークン：<strong className="mono">{formatSavedCardLabel(overview.savedCheckout)}</strong>（有効期限：<span className="mono">{overview.savedCheckout.cardExp || "未設定"}</span>）
+                                    <br />
+                                    ※カードを変更しない場合は下のカード番号欄を空欄のまま保存できます。
+                                  </div>
+                                </div>
+                              )}
                               <div className="field field-full">
                                 <label htmlFor="sv-cc-num">
-                                  クレジットカード番号（VISA / Mastercard / JCB / AMEX / Diners）
+                                  新しいクレジットカード番号（変更時のみ入力・即座にトークン化され番号自体は非保持）
                                   {savedCardDigits.length >= 14 && (
                                     <span className="points-chip" style={{ marginLeft: "0.5rem" }}>
                                       {detectClientCardBrand(cardNumber)} 末尾 {savedCardDigits.slice(-4)}
@@ -1497,16 +1775,17 @@ export function AccountPage({
                                 <input
                                   id="sv-cc-num"
                                   type="text"
+                                  autoComplete="cc-number"
                                   inputMode="numeric"
                                   maxLength={19}
-                                  placeholder="カード番号を入力"
+                                  placeholder="新しくトークン登録する場合のみカード番号を入力"
                                   value={cardNumber}
                                   onChange={(e) => setCardNumber(formatCardNumberDisplay(e.target.value))}
                                 />
                               </div>
                               <div className="field">
                                 <label htmlFor="sv-cc-name">カード名義人</label>
-                                <input id="sv-cc-name" type="text" placeholder="TARO YAMADA" value={cardName} onChange={(e) => setCardName(e.target.value)} />
+                                <input id="sv-cc-name" type="text" autoComplete="cc-name" placeholder="TARO YAMADA" value={cardName} onChange={(e) => setCardName(e.target.value)} />
                               </div>
                               <div className="field">
                                 <label htmlFor="sv-cc-inst">お支払い回数</label>
@@ -1521,21 +1800,35 @@ export function AccountPage({
                               </div>
                               <div className="field">
                                 <label htmlFor="sv-cc-exp">有効期限（MM/YY）</label>
+                                <span id="sv-cc-exp-hint" className="field-hint">形式：MM/YY（例：08/29）</span>
                                 <input
                                   id="sv-cc-exp"
                                   type="text"
+                                  autoComplete="cc-exp"
                                   inputMode="numeric"
                                   maxLength={5}
                                   placeholder="08/29"
+                                  aria-describedby="sv-cc-exp-hint"
                                   value={cardExp}
                                   onChange={(e) => setCardExp(formatCardExpiryDisplay(e.target.value))}
                                 />
                               </div>
                               <div className="field">
-                                <label>セキュリティコード（CVV / CID）</label>
-                                <div style={{ fontSize: "12px", color: "var(--ink-secondary)", padding: "0.5rem 0.65rem", border: "1px dashed var(--border-strong)", background: "var(--bg-paper)" }}>
-                                  PCI DSSセキュリティ基準に基づきサーバーへは一切保存いたしません。決済の都度ご入力ください。
-                                </div>
+                                <label htmlFor="sv-cc-csc">
+                                  セキュリティコード（{savedCardMeta.cscLength}桁・新カード登録時の検証のみ／完全非保存）
+                                </label>
+                                <span id="sv-cc-csc-hint" className="field-hint">トークン発行確認後に即座に破棄されます</span>
+                                <input
+                                  id="sv-cc-csc"
+                                  type="text"
+                                  autoComplete="cc-csc"
+                                  inputMode="numeric"
+                                  maxLength={savedCardMeta.cscLength}
+                                  placeholder={cardNumber.trim() ? (savedCardMeta.cscLength === 4 ? "1234" : "123") : "カード変更時のみ"}
+                                  aria-describedby="sv-cc-csc-hint"
+                                  value={cardCscTemp}
+                                  onChange={(e) => setCardCscTemp(e.target.value.replace(/\D/g, "").slice(0, savedCardMeta.cscLength))}
+                                />
                               </div>
                             </>
                           )}
@@ -1574,7 +1867,7 @@ export function AccountPage({
 
                         <div style={{ marginTop: "1.35rem", display: "flex", justifyContent: "flex-end", gap: "0.65rem" }}>
                           <button type="submit" className="btn btn-primary" disabled={savingProfile}>
-                            {savingProfile ? "保存しています..." : "お届け先・決済情報を保存する"}
+                            {savingProfile ? "トークン発行・保存中..." : "お届け先・決済トークンを保存する"}
                           </button>
                         </div>
                       </form>
@@ -1696,7 +1989,11 @@ export function AccountPage({
                               <button
                                 type="button"
                                 className="btn btn-secondary btn-sm"
-                                onClick={() => {
+                                onClick={async () => {
+                                  if (addr.locked || !reauthVerified) {
+                                    await handleUnlockAndEditProfile();
+                                    return;
+                                  }
                                   setCustomerName(addr.customerName);
                                   setCustomerKana(addr.customerKana);
                                   setCustomerPhone(addr.customerPhone);
@@ -1708,7 +2005,7 @@ export function AccountPage({
                                   setProfileDirty(true);
                                 }}
                               >
-                                標準フォームへ反映
+                                {addr.locked || !reauthVerified ? "再認証して編集へ反映" : "標準フォームへ反映"}
                               </button>
                               <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleDeleteAddress(addr.id)}>
                                 削除
@@ -1833,15 +2130,95 @@ export function AccountPage({
                 </div>
               )}
 
-              {/* PRIVACY & WITHDRAWAL TAB */}
+              {/* PRIVACY, SESSIONS, DSR & WITHDRAWAL TAB */}
               {tab === "privacy" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem", maxWidth: "780px" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem", maxWidth: "840px" }}>
                   {prefMsg && (
                     <div className="alert-box success" role="status">
                       {prefMsg}
                     </div>
                   )}
+                  {prefErr && (
+                    <div className="alert-box error" role="alert">
+                      {prefErr}
+                    </div>
+                  )}
 
+                  {/* Active Sessions & Multi-Device Management */}
+                  <div className="checkout-card">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "0.65rem", marginBottom: "0.85rem" }}>
+                      <div>
+                        <div className="eyebrow">ACTIVE SESSIONS &amp; MULTI-DEVICE SECURITY</div>
+                        <h2 style={{ margin: "0.2rem 0 0", fontSize: "17px" }}>ログイン中の端末・セッション管理</h2>
+                        <p style={{ margin: "0.3rem 0 0", fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                          セッション有効期限は最大7日間（無操作24時間で自動失効）、個人・決済情報の再認証は10分間有効です。
+                        </p>
+                      </div>
+                      <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={sessionBusy || activeSessions.filter((s) => !s.isCurrent).length === 0}
+                          onClick={handleRevokeOtherSessions}
+                        >
+                          他の端末をすべてログアウト
+                        </button>
+                        {onLogoutAllDevices && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ color: "var(--ec-red)" }}
+                            onClick={() => {
+                              if (window.confirm("現在ご利用中の端末を含むすべての端末からログアウトしますか？")) {
+                                onLogoutAllDevices();
+                              }
+                            }}
+                          >
+                            全端末からログアウト
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {activeSessions.length > 0 ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                        {activeSessions.map((s) => (
+                          <div
+                            key={s.id}
+                            className="bank-info-box"
+                            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.65rem" }}
+                          >
+                            <div style={{ fontSize: "12.5px" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: "0.45rem", flexWrap: "wrap" }}>
+                                <strong>{s.deviceLabel}</strong>
+                                {s.isCurrent && <span className="ec-badge ok">現在の端末</span>}
+                                {s.reauthVerified && <span className="ec-badge">再認証済</span>}
+                              </div>
+                              <div className="mono" style={{ fontSize: "11.5px", color: "var(--ink-muted)", marginTop: "0.2rem" }}>
+                                ネットワーク：{s.ipPrefix} ／ 最終利用：{formatJapaneseDateTime(s.lastSeenAt)} ／ 期限：{formatJapaneseDateTime(s.expiresAt)}
+                              </div>
+                            </div>
+                            {!s.isCurrent && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                disabled={sessionBusy}
+                                onClick={() => handleRevokeSession(s.id)}
+                              >
+                                この端末を失効
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p style={{ margin: 0, fontSize: "12.5px", color: "var(--ink-muted)" }}>
+                        有効なセッション情報を読み込み中です。
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Notification & Browsing History Preferences */}
                   <div className="checkout-card">
                     <div className="eyebrow">NOTIFICATION &amp; HISTORY PREFERENCES</div>
                     <h2 style={{ margin: "0.2rem 0 0.75rem", fontSize: "17px" }}>通知・閲覧履歴の記録設定</h2>
@@ -1857,7 +2234,7 @@ export function AccountPage({
                         <span>
                           <strong>お知らせ・キャンペーンメール通知</strong>
                           <span style={{ display: "block", fontSize: "12px", color: "var(--ink-muted)" }}>
-                            ※注文確認・発送通知・製品安全リコール等の重要な業務連絡メールは本設定に関わらず送信されます。
+                            ※注文確認・発送通知・返金完了・セキュリティ／再認証通知等の重要な業務連絡メールは本設定に関わらず送信されます。
                           </span>
                         </span>
                       </label>
@@ -1879,17 +2256,135 @@ export function AccountPage({
                     </div>
                   </div>
 
+                  {/* Online APPI Data Subject Request (Disclosure / Correction / Deletion / Auth Help) */}
+                  <div className="checkout-card">
+                    <div className="eyebrow">PERSONAL DATA DISCLOSURE &amp; DELETION REQUEST (APPI)</div>
+                    <h2 style={{ margin: "0.2rem 0 0.5rem", fontSize: "17px" }}>
+                      個人情報保護法に基づく開示・訂正・削除請求フォーム（原則14営業日以内回答・無料）
+                    </h2>
+                    <p style={{ margin: "0 0 0.9rem", fontSize: "12.5px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
+                      保有個人データの開示・訂正・消去・第三者提供停止、またはGoogleアカウントログイン／認証セキュリティに関するご請求をオンラインで受け付け、受付番号（<code className="mono">DSR-...</code>）と確認通知メールを即時発行します。保持期間の詳細は{" "}
+                      <a
+                        href="/legal/privacy"
+                        onClick={(e) => {
+                          if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+                          e.preventDefault();
+                          onNavigate("/legal/privacy");
+                        }}
+                        style={{ color: "var(--ec-link)", textDecoration: "underline" }}
+                      >
+                        プライバシーポリシー
+                      </a>{" "}
+                      をご確認ください。
+                    </p>
+                    <form onSubmit={handleSubmitDsr} className="form-grid" style={{ gap: "0.75rem" }}>
+                      <div className="field">
+                        <label htmlFor="dsr-type">ご請求の区分</label>
+                        <select
+                          id="dsr-type"
+                          value={dsrType}
+                          onChange={(e) => setDsrType(e.target.value as typeof dsrType)}
+                        >
+                          <option value="disclosure">保有個人データの開示請求</option>
+                          <option value="correction">個人情報の訂正・追加・削除請求</option>
+                          <option value="deletion">個人情報の利用停止・消去請求</option>
+                          <option value="suspension">第三者提供の停止請求</option>
+                          <option value="password_auth_help">ログイン・再認証・パスワード/アカウント保護のご相談</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="dsr-order">関連ご注文番号（任意）</label>
+                        <input
+                          id="dsr-order"
+                          type="text"
+                          placeholder="例：MF-20261226-..."
+                          value={dsrOrderNo}
+                          onChange={(e) => setDsrOrderNo(e.target.value)}
+                        />
+                      </div>
+                      <div className="field field-full">
+                        <label htmlFor="dsr-details">ご請求内容の詳細（10文字以上・必須）</label>
+                        <textarea
+                          id="dsr-details"
+                          rows={3}
+                          required
+                          placeholder="対象となるデータ項目やご希望の対応内容をご記入ください（カード番号・パスワード等は入力しないでください）。"
+                          value={dsrDetails}
+                          onChange={(e) => setDsrDetails(e.target.value)}
+                        />
+                      </div>
+                      <div className="field field-full">
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={dsrBusy}>
+                          {dsrBusy ? "送信中..." : "個人情報開示・削除請求を送信する"}
+                        </button>
+                      </div>
+                    </form>
+
+                    {privacyRequests.length > 0 && (
+                      <div style={{ marginTop: "1.1rem", borderTop: "1px solid var(--border-hairline)", paddingTop: "0.9rem" }}>
+                        <h3 style={{ margin: "0 0 0.55rem", fontSize: "13.5px" }}>受付済みの個人情報ご請求履歴</h3>
+                        <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+                          {privacyRequests.map((req) => (
+                            <div key={req.requestNumber} className="bank-info-box" style={{ fontSize: "12px" }}>
+                              <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
+                                <strong className="mono">{req.requestNumber}</strong>
+                                <span className="ec-badge">{req.status}</span>
+                              </div>
+                              <div style={{ color: "var(--ink-muted)", marginTop: "0.15rem" }}>
+                                区分：{req.requestType} ／ 受付日時：{formatJapaneseDateTime(req.createdAt)}
+                              </div>
+                              <div style={{ marginTop: "0.25rem" }}>{req.details}</div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Security & Auth Notification Inbox */}
+                  <div className="checkout-card">
+                    <div className="eyebrow">SECURITY &amp; AUTHENTICATION NOTIFICATIONS</div>
+                    <h2 style={{ margin: "0.2rem 0 0.5rem", fontSize: "17px" }}>セキュリティ・認証関連メール送信履歴</h2>
+                    <p style={{ margin: "0 0 0.85rem", fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                      別端末ログイン、Google再認証、セッション失効、MCPトークン発行、個人情報開示請求等のセキュリティ通知メールの配信記録です。
+                    </p>
+                    {securityEmails.length > 0 ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+                        {securityEmails.slice(0, 10).map((em) => (
+                          <details key={em.id} className="bank-info-box" style={{ fontSize: "12px" }}>
+                            <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                              <span className="mono" style={{ color: "var(--ink-muted)", marginRight: "0.5rem" }}>
+                                {formatJapaneseDateTime(em.createdAt)}
+                              </span>
+                              {em.subject}
+                              <span className="ec-badge" style={{ marginLeft: "0.5rem" }}>
+                                {em.deliveryProvider}/{em.deliveryStatus}
+                              </span>
+                            </summary>
+                            <pre className="email-preview-pre" style={{ marginTop: "0.5rem" }}>{em.textBody}</pre>
+                          </details>
+                        ))}
+                      </div>
+                    ) : (
+                      <p style={{ margin: 0, fontSize: "12.5px", color: "var(--ink-muted)" }}>
+                        セキュリティ通知の送信履歴はまだありません。
+                      </p>
+                    )}
+                  </div>
+
+                  {/* JSON Data Portability Export (Step-Up Re-Auth Required) */}
                   <div className="checkout-card">
                     <div className="eyebrow">DATA PORTABILITY (JSON EXPORT)</div>
-                    <h2 style={{ margin: "0.2rem 0 0.5rem", fontSize: "17px" }}>保有個人データのエクスポート</h2>
+                    <h2 style={{ margin: "0.2rem 0 0.5rem", fontSize: "17px" }}>保有個人データのJSONエクスポート</h2>
                     <p style={{ margin: "0 0 0.9rem", fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-                      個人情報保護法に基づくデータ確認・ポータビリティ対応として、お客様のアカウント情報・保存済み配送先（カード番号末尾4桁のみ）・注文履歴・欲しいものリスト・閲覧履歴・ポイント明細をJSON形式でダウンロードできます。
+                      個人情報保護法に基づくデータポータビリティ対応として、お客様のアカウント情報・保存済み配送先（決済トークン末尾4桁のみ）・注文履歴・欲しいものリスト・閲覧履歴・ポイント明細をJSON形式で即時ダウンロードできます（実行時にGoogle再認証が必要です）。
                     </p>
-                    <button type="button" className="btn btn-secondary btn-sm" disabled={exportBusy} onClick={handleExportData}>
-                      {exportBusy ? "生成中..." : "マイデータをJSON形式でダウンロード"}
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={exportBusy || reauthBusy} onClick={handleExportData}>
+                      {exportBusy ? "生成中..." : reauthVerified ? "マイデータをJSON形式でダウンロード" : "Google再認証してJSONエクスポート"}
                     </button>
                   </div>
 
+                  {/* Account Withdrawal & Google Unlink (Step-Up Re-Auth Required) */}
                   <div className="checkout-card" style={{ borderColor: "#e6b8c2" }}>
                     <div className="eyebrow" style={{ color: "var(--ec-red)" }}>
                       ACCOUNT WITHDRAWAL &amp; GOOGLE UNLINK
@@ -1898,9 +2393,9 @@ export function AccountPage({
                       退会・Googleアカウント連携の解除
                     </h2>
                     <p style={{ margin: "0 0 0.85rem", fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-                      退会を実行すると、保存済みお届け先・決済情報、登録住所録、欲しいものリスト、閲覧履歴、ニュースレター登録、MCPアクセストークン、および保有ポイントが直ちに削除・失効され、Googleアカウント連携が解除されます。
+                      退会を実行すると、保存済みお届け先・決済トークン、登録住所録、欲しいものリスト、閲覧履歴、ニュースレター登録、全ログインセッション、MCPアクセストークン、および保有ポイントが直ちに削除・失効され、Googleアカウント連携が解除されます（実行時にGoogle再認証が必要です）。
                       <br />
-                      ※税法および電子帳簿保存法に基づき、確定済みのご注文会計・適格請求書記録のみ法定期間保管いたします。
+                      ※税法および電子帳簿保存法に基づき、確定済みのご注文会計・適格請求書記録のみ法定期間（7年間）保管いたします。
                     </p>
                     <form onSubmit={handleWithdrawAccount}>
                       <label style={{ display: "flex", alignItems: "flex-start", gap: "0.55rem", fontSize: "13px", marginBottom: "0.75rem", cursor: "pointer" }}>
@@ -1931,24 +2426,24 @@ export function AccountPage({
                         type="submit"
                         className="btn btn-secondary btn-sm"
                         style={{ borderColor: "var(--ec-red)", color: "var(--ec-red)" }}
-                        disabled={withdrawBusy}
+                        disabled={withdrawBusy || reauthBusy}
                       >
-                        {withdrawBusy ? "退会処理中..." : "退会・Google連携解除を実行する"}
+                        {withdrawBusy ? "退会処理中..." : "Google再認証のうえ退会・Google連携解除を実行する"}
                       </button>
                     </form>
                   </div>
                 </div>
               )}
 
-              {/* PERSONAL MCP BEARER TOKEN TAB */}
+              {/* PERSONAL MCP BEARER TOKEN TAB (v2.5.0 Mandatory Auth + Read/Write Scope Separation) */}
               {tab === "mcp" && (
-                <div className="checkout-card" style={{ maxWidth: "760px" }}>
-                  <div className="eyebrow">PERSONAL MCP BEARER TOKEN</div>
+                <div className="checkout-card" style={{ maxWidth: "820px" }}>
+                  <div className="eyebrow">PERSONAL MCP BEARER TOKEN (v2.5.0 SCOPED AUTH)</div>
                   <h2 style={{ margin: "0.2rem 0 0.5rem", fontSize: "18px", borderBottom: "none", paddingBottom: 0 }}>
-                    個人用 MCP アクセストークン管理
+                    個人用 MCP アクセストークン管理（読み取り／書き込み権限分離）
                   </h2>
                   <p style={{ margin: "0 0 1rem", fontSize: "13px", color: "var(--ink-secondary)", lineHeight: 1.75 }}>
-                    外部のMCPクライアント（Meta Muse / Claude Desktop / Cursor等）からご自身のアカウント情報（<code>account</code>）や購入履歴照会（<code>orders_lookup</code>）へ安全にアクセスするための個人用 Bearer トークンを発行・失効できます。発行されたトークンは1回のみ表示され、サーバーにはSHA-256ハッシュ値のみ保管されます。
+                    Mono FIELD MCP v2.5.0 ではすべてのツール呼び出し（<code>POST /mcp</code>・<code>DELETE /mcp</code>）に認証が必要です。用途に応じて最小権限のスコープ（読み取り専用 <code>read</code> または 読み取り＋書き込み <code>read,write</code>）を選択して発行できます。発行トークンは1回のみ表示され、サーバーにはSHA-256ハッシュ値のみ保管されます。
                   </p>
 
                   {mcpTokenMsg && (
@@ -2000,25 +2495,116 @@ export function AccountPage({
                     </div>
                   )}
 
-                  <form onSubmit={handleIssueMcpToken} style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap", alignItems: "flex-end" }}>
-                    <div className="field" style={{ flex: 1, minWidth: "220px" }}>
-                      <label htmlFor="mcp-token-label">クライアント識別メモ</label>
-                      <input
-                        id="mcp-token-label"
-                        type="text"
-                        maxLength={40}
-                        value={mcpTokenLabel}
-                        onChange={(e) => setMcpTokenLabel(e.target.value)}
-                        placeholder="例：Meta Muse / 自宅PC"
-                      />
+                  <form onSubmit={handleIssueMcpToken} style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+                    <div className="form-grid">
+                      <div className="field">
+                        <label htmlFor="mcp-token-label">クライアント識別メモ</label>
+                        <input
+                          id="mcp-token-label"
+                          type="text"
+                          maxLength={40}
+                          value={mcpTokenLabel}
+                          onChange={(e) => setMcpTokenLabel(e.target.value)}
+                          placeholder="例：Meta Muse / 自宅PC"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>権限スコープ</label>
+                        <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem", fontSize: "12.5px", marginTop: "0.2rem" }}>
+                          <label style={{ display: "flex", alignItems: "center", gap: "0.45rem", cursor: "pointer" }}>
+                            <input
+                              type="radio"
+                              name="mcp-scope"
+                              value="read"
+                              checked={mcpTokenScope === "read"}
+                              onChange={() => setMcpTokenScope("read")}
+                              style={{ width: "auto" }}
+                            />
+                            <span>
+                              <strong>read（読み取り専用・90日有効・推奨）</strong>：検索・詳細・ランキング・照会・クーポン検証のみ
+                            </span>
+                          </label>
+                          <label style={{ display: "flex", alignItems: "center", gap: "0.45rem", cursor: "pointer" }}>
+                            <input
+                              type="radio"
+                              name="mcp-scope"
+                              value="read,write"
+                              checked={mcpTokenScope === "read,write"}
+                              onChange={() => setMcpTokenScope("read,write")}
+                              style={{ width: "auto" }}
+                            />
+                            <span>
+                              <strong>read,write（読み取り＋書き込み・30日有効・要Google再認証）</strong>：注文作成・キャンセル・RMA・レビュー/掲示板投稿を許可
+                            </span>
+                          </label>
+                        </div>
+                      </div>
                     </div>
-                    <button type="submit" className="btn btn-primary btn-sm" disabled={mcpTokenBusy}>
-                      {mcpTokenBusy ? "処理中..." : "新しいトークンを発行する"}
-                    </button>
-                    <button type="button" className="btn btn-ghost btn-sm" disabled={mcpTokenBusy} onClick={handleRevokeMcpTokens}>
-                      発行済みトークンをすべて失効
-                    </button>
+                    <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap" }}>
+                      <button type="submit" className="btn btn-primary btn-sm" disabled={mcpTokenBusy || reauthBusy}>
+                        {mcpTokenBusy ? "発行中..." : mcpTokenScope === "read,write" ? "Google再認証して read,write トークンを発行" : "read 専用トークンを発行"}
+                      </button>
+                      <button type="button" className="btn btn-ghost btn-sm" disabled={mcpTokenBusy} onClick={handleRevokeMcpTokens}>
+                        発行済みトークンをすべて失効
+                      </button>
+                    </div>
                   </form>
+
+                  {/* Active Issued Tokens Table */}
+                  <div style={{ marginTop: "1.25rem", borderTop: "1px solid var(--border-hairline)", paddingTop: "1rem" }}>
+                    <h3 style={{ margin: "0 0 0.6rem", fontSize: "14px" }}>発行済みMCPトークン一覧</h3>
+                    {mcpTokensList.length > 0 ? (
+                      <div className="table-wrapper">
+                        <table className="data-table" style={{ fontSize: "12px" }}>
+                          <thead>
+                            <tr>
+                              <th>メモ</th>
+                              <th>プレフィックス</th>
+                              <th>スコープ</th>
+                              <th>最終利用 / 期限</th>
+                              <th>操作</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {mcpTokensList.map((tk) => (
+                              <tr key={tk.tokenId}>
+                                <td>{tk.label}</td>
+                                <td className="mono">{tk.tokenPrefix}</td>
+                                <td className="mono">
+                                  <span className={`ec-badge ${tk.scopes.includes("write") ? "warn" : "ok"}`}>
+                                    {tk.scopes.join(", ")}
+                                  </span>
+                                </td>
+                                <td className="mono">
+                                  {tk.lastUsedAt ? formatJapaneseDateTime(tk.lastUsedAt) : "未使用"}
+                                  <br />
+                                  期限：{tk.expiresAt ? formatJapaneseDate(tk.expiresAt) : "—"}
+                                </td>
+                                <td>
+                                  {tk.active ? (
+                                    <button
+                                      type="button"
+                                      className="btn btn-secondary btn-sm"
+                                      disabled={mcpTokenBusy}
+                                      onClick={() => handleRevokeSingleMcpToken(tk.tokenId)}
+                                    >
+                                      失効
+                                    </button>
+                                  ) : (
+                                    <span style={{ color: "var(--ink-muted)" }}>失効済</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <p style={{ margin: 0, fontSize: "12.5px", color: "var(--ink-muted)" }}>
+                        有効なMCPアクセストークンはまだ発行されていません。
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
             </>

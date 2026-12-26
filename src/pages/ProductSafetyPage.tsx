@@ -50,14 +50,16 @@ export function ProductSafetyPage({ user, savedCheckout, onNavigate }: ProductSa
   };
 
   useEffect(() => {
-    if (!user) return;
-    if (savedCheckout) {
+    if (!user) {
+      setReporterName("");
+      setReporterEmail("");
+      setReporterPhone("");
+      return;
+    }
+    if (savedCheckout && !savedCheckout.locked) {
       if (!reporterName && savedCheckout.customerName) setReporterName(savedCheckout.customerName);
       if (!reporterEmail && savedCheckout.customerEmail) setReporterEmail(savedCheckout.customerEmail);
       if (!reporterPhone && savedCheckout.customerPhone) setReporterPhone(savedCheckout.customerPhone);
-    } else {
-      if (!reporterName && user.name) setReporterName(user.name);
-      if (!reporterEmail && user.email) setReporterEmail(user.email);
     }
   }, [savedCheckout, user]);
 

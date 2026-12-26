@@ -106,6 +106,12 @@ export interface CartItem {
 export type PaymentMethod = "credit_card" | "paypay" | "bank_transfer" | "konbini";
 
 export interface SavedCheckoutProfile {
+  locked?: boolean;
+  hasPaymentToken?: boolean;
+  paymentToken?: string;
+  cardBrand?: string;
+  cardLast4?: string;
+  cardMasked?: string;
   customerName: string;
   customerKana: string;
   customerEmail: string;
@@ -116,10 +122,10 @@ export interface SavedCheckoutProfile {
   addressLine2: string;
   deliveryTime: string;
   paymentMethod: PaymentMethod;
-  cardNumber: string;
+  cardNumber?: string;
   cardName: string;
   cardExp: string;
-  cardCsc: string;
+  cardCsc?: string;
   cardInstallments: string;
   paypayPhone: string;
   konbiniStore: string;
@@ -128,6 +134,7 @@ export interface SavedCheckoutProfile {
 
 export interface SavedAddressRecord {
   id: string;
+  locked?: boolean;
   label: string;
   customerName: string;
   customerKana: string;
@@ -138,6 +145,57 @@ export interface SavedAddressRecord {
   addressLine2: string;
   isDefault: boolean;
   updatedAt: string;
+}
+
+export interface SessionInfo {
+  expiresAt: number | null;
+  idleExpiresAt?: number | null;
+  reauthVerified: boolean;
+  reauthExpiresAt: string | null;
+}
+
+export interface ActiveSessionRecord {
+  id: string;
+  deviceLabel: string;
+  ipPrefix: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  reauthVerified: boolean;
+  isCurrent: boolean;
+}
+
+export interface McpTokenRecord {
+  tokenId: string;
+  label: string;
+  tokenPrefix: string;
+  scopes: string[];
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  active: boolean;
+}
+
+export interface PrivacyRequestRecord {
+  requestNumber: string;
+  requestType: string;
+  requesterEmail: string;
+  details: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SystemEmailRecord {
+  id: number;
+  emailType: string;
+  toAddress: string;
+  subject: string;
+  textBody: string;
+  deliveryStatus: string;
+  deliveryProvider: string;
+  createdAt: string;
 }
 
 export interface CouponResult {
@@ -173,7 +231,9 @@ export type OrderEmailType =
   | "payment_confirmed"
   | "shipment_dispatched"
   | "order_cancelled"
-  | "rma_status_update";
+  | "rma_status_update"
+  | "refund_completed"
+  | "chargeback_notice";
 
 export interface OrderEmailRecord {
   id: number;
@@ -309,6 +369,7 @@ export interface AuthMeResponse {
   firstCouponEligible: boolean;
   googleConfigured: boolean;
   savedCheckout?: SavedCheckoutProfile | null;
+  session?: SessionInfo | null;
 }
 
 export interface PointTransaction {
@@ -327,6 +388,7 @@ export interface AccountOverview {
   pointTransactions: PointTransaction[];
   savedCheckout: SavedCheckoutProfile | null;
   addresses?: SavedAddressRecord[];
+  session?: SessionInfo | null;
 }
 
 export interface SafetyNotice {

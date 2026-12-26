@@ -10,6 +10,7 @@ import {
   lookupOrders,
   saveCheckoutProfileApi,
   submitInquiry,
+  tokenizePaymentCardApi,
   validateCoupon,
 } from "../lib/api";
 import {
@@ -274,9 +275,25 @@ export function MuseWorkspace({
     }
   }, [tab, user]);
 
-  // Pre-fill ONLY when authenticated with Google
+  // Pre-fill ONLY when savedCheckout is unlocked via step-up re-auth; wipe on logout
   useEffect(() => {
-    if (user && savedCheckout) {
+    if (!user) {
+      setName("");
+      setKana("");
+      setEmail("");
+      setPhone("");
+      setPostalCode("");
+      setAddressLine1("");
+      setAddressLine2("");
+      setCardNumber("");
+      setCardName("");
+      setCardExp("");
+      setCardCsc("");
+      setPaypayPhone("");
+      setBoardAuthor("");
+      return;
+    }
+    if (savedCheckout && savedCheckout.locked === false) {
       setName(savedCheckout.customerName || user.name || "");
       setKana(savedCheckout.customerKana || "");
       setEmail(savedCheckout.customerEmail || user.email || "");
@@ -287,7 +304,7 @@ export function MuseWorkspace({
       setAddressLine2(savedCheckout.addressLine2 || "");
       setDeliveryTime(savedCheckout.deliveryTime || DELIVERY_TIME_SLOTS[0]);
       setPaymentMethod(savedCheckout.paymentMethod || "credit_card");
-      setCardNumber(savedCheckout.cardNumber || "");
+      setCardNumber("");
       setCardName(savedCheckout.cardName || "");
       setCardExp(savedCheckout.cardExp || "");
       setCardCsc("");
@@ -295,9 +312,7 @@ export function MuseWorkspace({
       setPaypayPhone(savedCheckout.paypayPhone || "");
       if (savedCheckout.konbiniStore) setKonbiniStore(savedCheckout.konbiniStore);
       setBoardAuthor(savedCheckout.customerName || user.name || "");
-    } else if (user) {
-      setName((prev) => prev || user.name || "");
-      setEmail((prev) => prev || user.email || "");
+    } else {
       setBoardAuthor((prev) => prev || user.name || "");
     }
   }, [savedCheckout, user]);
@@ -453,6 +468,18 @@ export function MuseWorkspace({
 
     setSubmittingOrder(true);
     try {
+      let paymentToken: string | undefined;
+      if (paymentMethod === "credit_card") {
+        const tok = await tokenizePaymentCardApi({
+          cardNumber,
+          cardName,
+          cardExp,
+          cardCsc,
+          vault: false,
+        });
+        paymentToken = tok.paymentToken;
+      }
+
       const order = await createOrder({
         idempotencyKey: `muse-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         items: checkoutItems.map((i) => ({
@@ -477,16 +504,16 @@ export function MuseWorkspace({
         saveProfile: user ? saveProfile : false,
         payment: {
           method: paymentMethod,
-          cardNumber: paymentMethod === "credit_card" ? cardNumber : undefined,
+          paymentToken: paymentMethod === "credit_card" ? paymentToken : undefined,
           cardName: paymentMethod === "credit_card" ? cardName : undefined,
           cardExp: paymentMethod === "credit_card" ? cardExp : undefined,
-          cardCsc: paymentMethod === "credit_card" ? cardCsc : undefined,
           installments: paymentMethod === "credit_card" ? installments : undefined,
           paypayPhone: paymentMethod === "paypay" ? paypayPhone : undefined,
           konbiniStore: paymentMethod === "konbini" ? konbiniStore : undefined,
         },
       });
       setCardCsc("");
+      setCardNumber("");
       setDirectBuyItem(null);
       setCompletedOrder(order);
       onOrderComplete(order);
@@ -499,6 +526,17 @@ export function MuseWorkspace({
 
   const handleSaveProfileOnly = async () => {
     if (!user) return;
+    let paymentToken: string | undefined;
+    if (paymentMethod === "credit_card" && cardNumber.trim() && cardCsc.trim()) {
+      const tok = await tokenizePaymentCardApi({
+        cardNumber,
+        cardName,
+        cardExp,
+        cardCsc,
+        vault: true,
+      });
+      paymentToken = tok.paymentToken;
+    }
     const res = await saveCheckoutProfileApi({
       customerName: name,
       customerKana: kana,
@@ -510,13 +548,15 @@ export function MuseWorkspace({
       addressLine2,
       deliveryTime,
       paymentMethod,
-      cardNumber,
+      paymentToken,
       cardName,
       cardExp,
       cardInstallments: installments,
       paypayPhone,
       konbiniStore: konbiniStore || undefined,
     });
+    setCardNumber("");
+    setCardCsc("");
     onSavedCheckoutChanged(res.savedCheckout);
   };
 

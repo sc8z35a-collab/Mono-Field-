@@ -1,4 +1,6 @@
 Contact: mailto:security@monofield.jp
+Contact: mailto:incident@monofield.jp
+Contact: tel:+81-3-6412-8840
 Policy: https://mono-field.pages.dev/legal/security
 Canonical: https://mono-field.pages.dev/.well-known/security.txt
 Preferred-Languages: ja, en

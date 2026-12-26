@@ -4,8 +4,10 @@ import {
   checkFirstOrderEligibility,
   createOrder,
   fetchSavedCheckoutApi,
+  tokenizePaymentCardApi,
   validateCoupon,
 } from "../lib/api";
+import { reauthenticateWithGoogleFirebase } from "../lib/firebaseAuth";
 import {
   DELIVERY_TIME_SLOTS,
   GIFT_STYLES,
@@ -124,6 +126,7 @@ export function CheckoutDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
+  const submittingRef = useRef(false);
 
   const initialDraft = useMemo(() => readCheckoutDraft(), []);
   const [step, setStep] = useState<1 | 2 | 3 | 4>(
@@ -146,10 +149,15 @@ export function CheckoutDialog({
   const [giftMessage, setGiftMessage] = useState(initialDraft?.giftMessage || "");
   const [step1Errors, setStep1Errors] = useState<Record<string, string>>({});
 
-  // Step 2: Payment, Points & Opt-in Save
+  // Step 2: Payment, Points & Opt-in Save (tokenized card vault — NEVER holds raw PAN/CVV!)
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(initialDraft?.paymentMethod || "credit_card");
   const [cardFormExpanded, setCardFormExpanded] = useState(false);
-  const [hasServerSavedCard, setHasServerSavedCard] = useState(false);
+  const [savedProfileLocked, setSavedProfileLocked] = useState(false);
+  const [unlockingSaved, setUnlockingSaved] = useState(false);
+  const [unlockError, setUnlockError] = useState("");
+  const [savedPaymentToken, setSavedPaymentToken] = useState("");
+  const [savedCardBrand, setSavedCardBrand] = useState("");
+  const [savedCardLast4, setSavedCardLast4] = useState("");
   const [hasServerSavedAddress, setHasServerSavedAddress] = useState(false);
   const [cardNumber, setCardNumber] = useState("");
   const [cardName, setCardName] = useState("");
@@ -206,13 +214,33 @@ export function CheckoutDialog({
   const taxIncluded = Math.floor((total * 10) / 110);
   const pointsEarned = Math.floor(discountedProductSubtotal / 50);
 
-  const cardMeta = getClientCardMeta(cardNumber);
+  const usingVaultedCard = Boolean(savedPaymentToken && savedCardLast4 && !cardFormExpanded);
+  const cardMeta = usingVaultedCard
+    ? {
+        brand: savedCardBrand || "クレジットカード",
+        expectedLengths: [16],
+        cscLength: savedCardBrand === "AMEX" ? 4 : 3,
+      }
+    : getClientCardMeta(cardNumber);
   const cardDigitsOnly = cardNumber.replace(/\D/g, "");
-  const cardMetaReady =
-    cardMeta.expectedLengths.includes(cardDigitsOnly.length) &&
-    isValidClientLuhn(cardDigitsOnly) &&
-    validateClientCardExpiry(cardExp) === null &&
-    isValidClientCardholder(cardName);
+
+  // Regenerate idempotencyKey when cart/coupon/points composition changes (stable across retries/double-clicks!)
+  const orderFingerprint = useMemo(
+    () =>
+      JSON.stringify({
+        items: items.map((i) => [i.productId, i.variantCode, i.quantity]),
+        coupon: appliedCoupon?.valid ? appliedCoupon.code : "",
+        points: effectivePointsUsed,
+        gift: giftWrapping,
+        method: paymentMethod,
+      }),
+    [items, appliedCoupon?.valid, appliedCoupon?.code, effectivePointsUsed, giftWrapping, paymentMethod]
+  );
+
+  useEffect(() => {
+    if (!open || step === 4) return;
+    setIdempotencyKey(`idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  }, [open, orderFingerprint]);
 
   // Persist non-sensitive draft across reload / back / forward
   useEffect(() => {
@@ -307,41 +335,73 @@ export function CheckoutDialog({
     };
   }, [email, open]);
 
-  const applySavedProfile = (profile: SavedCheckoutProfile | null, fallbackUser: AuthUser | null) => {
-    if (!fallbackUser) return;
-    if (profile) {
-      setName((prev) => prev || profile.customerName || fallbackUser.name || "");
-      setKana((prev) => prev || profile.customerKana || "");
-      setEmail((prev) => prev || profile.customerEmail || fallbackUser.email || "");
-      setPhone((prev) => prev || profile.customerPhone || "");
-      setPostalCode((prev) => prev || profile.postalCode || "");
-      setPrefecture((prev) => (prev && prev !== "東京都" ? prev : profile.prefecture || "東京都"));
-      setAddressLine1((prev) => prev || profile.addressLine1 || "");
-      setAddressLine2((prev) => prev || profile.addressLine2 || "");
-      setDeliveryTime(profile.deliveryTime || DELIVERY_TIME_SLOTS[0]);
-      if (profile.paymentMethod) setPaymentMethod(profile.paymentMethod);
-
-      const formattedCard = profile.cardNumber ? formatCardNumberDisplay(profile.cardNumber) : "";
-      setCardNumber(formattedCard);
-      setCardName(profile.cardName || "");
-      setCardExp(profile.cardExp || "");
-      setCardCsc(""); // CVV/CSC is NEVER stored
-      setInstallments(profile.cardInstallments || "一括払い");
-      setPaypayPhone(profile.paypayPhone || "");
-      if (profile.konbiniStore) setKonbiniStore(profile.konbiniStore);
-
-      const digits = (profile.cardNumber || "").replace(/\D/g, "");
-      const cardComplete = Boolean(digits.length >= 14 && profile.cardExp && profile.cardName);
-      const addrComplete = Boolean(profile.customerName && profile.postalCode && profile.addressLine1 && profile.customerPhone);
-      setHasServerSavedCard(cardComplete);
-      setHasServerSavedAddress(addrComplete);
-      setCardFormExpanded(false);
-    } else {
-      setHasServerSavedCard(false);
+  const applyUnlockedSavedProfile = (profile: SavedCheckoutProfile | null, fallbackUser: AuthUser | null) => {
+    if (!fallbackUser || !profile) {
       setHasServerSavedAddress(false);
-      setCardFormExpanded(false);
-      setName((prev) => prev || fallbackUser.name);
-      setEmail((prev) => prev || fallbackUser.email);
+      setSavedPaymentToken("");
+      setSavedCardBrand("");
+      setSavedCardLast4("");
+      return;
+    }
+    // NEVER auto-fill locked (un-reauthenticated) masked data into inputs!
+    if (profile.locked !== false) {
+      setSavedProfileLocked(true);
+      setHasServerSavedAddress(false);
+      setSavedPaymentToken("");
+      setSavedCardBrand(profile.cardBrand || "");
+      setSavedCardLast4(profile.cardLast4 || "");
+      return;
+    }
+    setSavedProfileLocked(false);
+    setName(profile.customerName || fallbackUser.name || "");
+    setKana(profile.customerKana || "");
+    setEmail(profile.customerEmail || fallbackUser.email || "");
+    setPhone(profile.customerPhone || "");
+    setPostalCode(profile.postalCode || "");
+    setPrefecture(profile.prefecture || "東京都");
+    setAddressLine1(profile.addressLine1 || "");
+    setAddressLine2(profile.addressLine2 || "");
+    setDeliveryTime(profile.deliveryTime || DELIVERY_TIME_SLOTS[0]);
+    if (profile.paymentMethod) setPaymentMethod(profile.paymentMethod);
+
+    setCardNumber("");
+    setCardName(profile.cardName || "");
+    setCardExp(profile.cardExp || "");
+    setCardCsc(""); // CVV/CSC is NEVER stored
+    setInstallments(profile.cardInstallments || "一括払い");
+    setPaypayPhone(profile.paypayPhone || "");
+    if (profile.konbiniStore) setKonbiniStore(profile.konbiniStore);
+
+    setSavedPaymentToken(profile.paymentToken || "");
+    setSavedCardBrand(profile.cardBrand || "");
+    setSavedCardLast4(profile.cardLast4 || "");
+    const addrComplete = Boolean(profile.customerName && profile.postalCode && profile.addressLine1 && profile.customerPhone);
+    setHasServerSavedAddress(addrComplete);
+    setCardFormExpanded(false);
+  };
+
+  const handleUnlockSavedProfile = async () => {
+    if (!user || unlockingSaved) return;
+    setUnlockingSaved(true);
+    setUnlockError("");
+    try {
+      const reauth = await reauthenticateWithGoogleFirebase();
+      if (!reauth.ok) {
+        setUnlockError(reauth.error || "Google再認証に失敗しました。");
+        return;
+      }
+      const revealed = await fetchSavedCheckoutApi(true);
+      if (revealed) {
+        applyUnlockedSavedProfile(revealed, user);
+        onSavedCheckoutChanged?.(revealed);
+      } else {
+        setSavedProfileLocked(false);
+        setUnlockError("保存済みのお届け先・決済情報はまだ登録されていません。");
+      }
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : "保存済み情報の呼び出しに失敗しました。");
+    } finally {
+      setUnlockingSaved(false);
     }
   };
 
@@ -352,6 +412,7 @@ export function CheckoutDialog({
       const draft = readCheckoutDraft();
       setStep(draft?.step === 2 && draft.name && draft.email && draft.addressLine1 ? 2 : 1);
       setErrorMessage("");
+      setUnlockError("");
       setStep1Errors({});
       setCouponMsg("");
       setAgreedTerms(false);
@@ -360,15 +421,22 @@ export function CheckoutDialog({
       setCouponInput(appliedCoupon?.code || draft?.couponCode || "");
       setIdempotencyKey(`idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       if (user) {
-        applySavedProfile(savedCheckout, user);
-        fetchSavedCheckoutApi()
-          .then((latest) => {
-            if (latest) applySavedProfile(latest, user);
-          })
-          .catch(() => {});
+        if (savedCheckout && savedCheckout.locked === false) {
+          applyUnlockedSavedProfile(savedCheckout, user);
+        } else {
+          setSavedProfileLocked(Boolean(savedCheckout));
+          setHasServerSavedAddress(false);
+          setSavedPaymentToken("");
+          setSavedCardBrand(savedCheckout?.cardBrand || "");
+          setSavedCardLast4(savedCheckout?.cardLast4 || "");
+          setCardFormExpanded(false);
+        }
       } else {
-        setHasServerSavedCard(false);
+        setSavedProfileLocked(false);
         setHasServerSavedAddress(false);
+        setSavedPaymentToken("");
+        setSavedCardBrand("");
+        setSavedCardLast4("");
         setCardFormExpanded(false);
         setPointsToUse(0);
       }
@@ -438,48 +506,67 @@ export function CheckoutDialog({
     }
 
     if (paymentMethod === "credit_card") {
-      if (!cardFormExpanded && !(hasServerSavedCard && cardMetaReady)) {
-        setCardFormExpanded(true);
-        setErrorMessage("クレジットカード情報を入力してください。");
-        return;
-      }
-      const digits = cardNumber.replace(/\D/g, "");
-      if (!cardMeta.expectedLengths.includes(digits.length)) {
-        setCardFormExpanded(true);
-        setErrorMessage(
-          cardMeta.brand === "AMEX"
-            ? "American Express のカード番号は15桁の半角数字で入力してください。"
-            : cardMeta.brand === "Diners"
-              ? "Diners Club のカード番号は14桁（または16桁）の半角数字で入力してください。"
-              : "カード番号は16桁の半角数字で入力してください（AMEXは15桁・Dinersは14桁）。"
-        );
-        return;
-      }
-      if (!isValidClientLuhn(digits)) {
-        setCardFormExpanded(true);
-        setErrorMessage("カード番号の入力誤り（チェックディジット不一致）が検出されました。番号をご確認ください。");
-        return;
-      }
-      const expErr = validateClientCardExpiry(cardExp);
-      if (expErr) {
-        setCardFormExpanded(true);
-        setErrorMessage(expErr);
-        return;
-      }
-      const cscRe = new RegExp(`^\\d{${cardMeta.cscLength}}$`);
-      if (!cscRe.test(cardCsc.trim())) {
-        setErrorMessage(
-          cardMeta.cscLength === 4
-            ? "American Express のセキュリティコード（カード表面4桁の半角数字）を入力してください。"
-            : "セキュリティコード（カード裏面3桁の半角数字）を入力してください。"
-        );
-        (document.getElementById("cc-csc-saved") || document.getElementById("cc-csc"))?.focus();
-        return;
-      }
-      if (!isValidClientCardholder(cardName)) {
-        setCardFormExpanded(true);
-        setErrorMessage("カード名義人はローマ字（例：TARO YAMADA）または全角カタカナで入力してください。");
-        return;
+      if (usingVaultedCard) {
+        const expErr = validateClientCardExpiry(cardExp);
+        if (expErr) {
+          setCardFormExpanded(true);
+          setErrorMessage(`登録カードの有効期限が切れています（${expErr}）。新しいカードをご入力ください。`);
+          return;
+        }
+        const cscRe = new RegExp(`^\\d{${cardMeta.cscLength}}$`);
+        if (!cscRe.test(cardCsc.trim())) {
+          setErrorMessage(
+            cardMeta.cscLength === 4
+              ? "American Express のセキュリティコード（カード表面4桁の半角数字）を入力してください。"
+              : "セキュリティコード（カード裏面3桁の半角数字）を入力してください。"
+          );
+          document.getElementById("cc-csc-saved")?.focus();
+          return;
+        }
+      } else {
+        if (!cardFormExpanded) {
+          setCardFormExpanded(true);
+          setErrorMessage("クレジットカード情報を入力してください。");
+          return;
+        }
+        const digits = cardNumber.replace(/\D/g, "");
+        if (!cardMeta.expectedLengths.includes(digits.length)) {
+          setCardFormExpanded(true);
+          setErrorMessage(
+            cardMeta.brand === "AMEX"
+              ? "American Express のカード番号は15桁の半角数字で入力してください。"
+              : cardMeta.brand === "Diners"
+                ? "Diners Club のカード番号は14桁（または16桁）の半角数字で入力してください。"
+                : "カード番号は16桁の半角数字で入力してください（AMEXは15桁・Dinersは14桁）。"
+          );
+          return;
+        }
+        if (!isValidClientLuhn(digits)) {
+          setCardFormExpanded(true);
+          setErrorMessage("カード番号の入力誤り（チェックディジット不一致）が検出されました。番号をご確認ください。");
+          return;
+        }
+        const expErr = validateClientCardExpiry(cardExp);
+        if (expErr) {
+          setCardFormExpanded(true);
+          setErrorMessage(expErr);
+          return;
+        }
+        const cscRe = new RegExp(`^\\d{${cardMeta.cscLength}}$`);
+        if (!cscRe.test(cardCsc.trim())) {
+          setErrorMessage(
+            cardMeta.cscLength === 4
+              ? "American Express のセキュリティコード（カード表面4桁の半角数字）を入力してください。"
+              : "セキュリティコード（カード裏面3桁の半角数字）を入力してください。"
+          );
+          document.getElementById("cc-csc")?.focus();
+          return;
+        }
+        if (!isValidClientCardholder(cardName)) {
+          setCardFormExpanded(true);
+          setErrorMessage("カード名義人はローマ字（例：TARO YAMADA）または全角カタカナで入力してください。");
+          return;
+        }
       }
       if (["3回払い", "6回払い", "12回払い", "リボ払い"].includes(installments) && total < 3000) {
         setErrorMessage("3回以上の分割払い・リボ払いはご請求合計が税込3,000円以上のご注文でご利用いただけます。");
@@ -528,14 +615,33 @@ export function CheckoutDialog({
 
   const handleFinalSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     setErrorMessage("");
     if (!agreedTerms) {
       setErrorMessage("ご利用規約・特定商取引法に基づく表記・プライバシーポリシーへの同意が必要です。");
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
+      let paymentTokenForOrder: string | undefined;
+      if (paymentMethod === "credit_card") {
+        if (usingVaultedCard) {
+          paymentTokenForOrder = savedPaymentToken;
+        } else {
+          // Always tokenize via payment gateway endpoint FIRST — NEVER transmit raw cardNumber/CVV to /api/orders!
+          const tok = await tokenizePaymentCardApi({
+            cardNumber,
+            cardName,
+            cardExp,
+            cardCsc,
+            vault: false,
+          });
+          paymentTokenForOrder = tok.paymentToken;
+        }
+      }
+
       const order = await createOrder({
         idempotencyKey,
         items: items.map((i) => ({
@@ -566,10 +672,9 @@ export function CheckoutDialog({
         saveProfile: user ? saveProfile : false,
         payment: {
           method: paymentMethod,
-          cardNumber: paymentMethod === "credit_card" ? cardNumber : undefined,
+          paymentToken: paymentMethod === "credit_card" ? paymentTokenForOrder : undefined,
           cardName: paymentMethod === "credit_card" ? cardName : undefined,
           cardExp: paymentMethod === "credit_card" ? cardExp : undefined,
-          cardCsc: paymentMethod === "credit_card" ? cardCsc : undefined,
           installments: paymentMethod === "credit_card" ? installments : undefined,
           paypayPhone: paymentMethod === "paypay" ? paypayPhone : undefined,
           konbiniStore: paymentMethod === "konbini" ? konbiniStore : undefined,
@@ -578,11 +683,10 @@ export function CheckoutDialog({
 
       clearCheckoutDraft();
       setCardCsc("");
-      if (!user || !saveProfile) {
-        setCardNumber("");
-        setCardExp("");
-      } else if (onSavedCheckoutChanged) {
-        fetchSavedCheckoutApi().then((latest) => onSavedCheckoutChanged(latest)).catch(() => {});
+      setCardNumber("");
+      setCardExp("");
+      if (user && saveProfile && onSavedCheckoutChanged) {
+        fetchSavedCheckoutApi(false).then((latest) => onSavedCheckoutChanged(latest)).catch(() => {});
       }
       setCompletedOrder(order);
       setStep(4);
@@ -590,6 +694,7 @@ export function CheckoutDialog({
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "注文の確定に失敗しました。");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -601,9 +706,10 @@ export function CheckoutDialog({
     return `目安：約 ${formatYen(Math.ceil(total / n))}/回 × ${n}回（別途カード会社所定手数料）`;
   }, [installments, total]);
 
+  const activeCardLast4 = usingVaultedCard ? savedCardLast4 : cardDigitsOnly.slice(-4);
   const paymentMethodLabel =
     paymentMethod === "credit_card"
-      ? `クレジットカード（${cardMeta.brand || "カード"} 末尾 ${cardDigitsOnly.slice(-4)} / ${installments}）`
+      ? `クレジットカード決済（${cardMeta.brand || "カード"} 末尾 ${activeCardLast4}・トークン決済 / ${installments}）`
       : paymentMethod === "paypay"
         ? `PayPayオンライン決済（${paypayPhone}）`
         : paymentMethod === "bank_transfer"
@@ -707,14 +813,50 @@ export function CheckoutDialog({
                 <form id="checkout-step1-form" onSubmit={handleStep1Submit} className="checkout-card" noValidate>
                   <h3>お客様情報・お届け先</h3>
 
+                  {user && savedProfileLocked && !hasServerSavedAddress && (
+                    <div
+                      className="alert-box"
+                      style={{
+                        marginBottom: "1rem",
+                        fontSize: "12.5px",
+                        display: "flex",
+                        flexWrap: "wrap",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: "0.6rem",
+                      }}
+                    >
+                      <span>
+                        <strong>保存済みお届け先・登録カード（保護ロック中）</strong>
+                        <br />
+                        セキュリティ保護のため、保存済みの個人情報・決済トークンの呼び出しにはGoogle再認証（10分間有効）が必要です。
+                      </span>
+                      <button
+                        type="button"
+                        id="checkout-reauth-unlock-btn"
+                        className="btn btn-secondary btn-sm"
+                        disabled={unlockingSaved}
+                        onClick={handleUnlockSavedProfile}
+                      >
+                        {unlockingSaved ? "Google再認証中..." : "Google再認証して呼び出す"}
+                      </button>
+                    </div>
+                  )}
+
+                  {unlockError && (
+                    <div className="alert-box error" role="alert" style={{ marginBottom: "1rem", fontSize: "12.5px" }}>
+                      {unlockError}
+                    </div>
+                  )}
+
                   {user && hasServerSavedAddress && (
                     <div className="alert-box success" style={{ marginBottom: "1rem", fontSize: "12.5px" }}>
-                      <strong>Googleアカウント保存済みお届け先を入力しました</strong>（{user.email}）
+                      <strong>Google再認証済み：保存済みお届け先を入力しました</strong>（{user.email}）
                     </div>
                   )}
 
                   {Object.keys(step1Errors).length > 0 && (
-                    <div className="alert-box error" role="alert" style={{ marginBottom: "1rem" }}>
+                    <div className="alert-box error" role="alert" aria-live="assertive" style={{ marginBottom: "1rem" }}>
                       入力内容に不備があります。赤字の項目をご確認ください。
                     </div>
                   )}
@@ -728,6 +870,7 @@ export function CheckoutDialog({
                         type="text"
                         required
                         autoComplete="name"
+                        enterKeyHint="next"
                         placeholder="山田 太郎"
                         aria-invalid={Boolean(step1Errors["co-name"])}
                         aria-describedby={step1Errors["co-name"] ? "co-name-error" : "co-name-hint"}
@@ -747,6 +890,7 @@ export function CheckoutDialog({
                         id="co-kana"
                         type="text"
                         required
+                        enterKeyHint="next"
                         placeholder="ヤマダ タロウ"
                         aria-invalid={Boolean(step1Errors["co-kana"])}
                         aria-describedby={step1Errors["co-kana"] ? "co-kana-error" : "co-kana-hint"}
@@ -767,6 +911,7 @@ export function CheckoutDialog({
                         type="email"
                         required
                         autoComplete="email"
+                        enterKeyHint="next"
                         placeholder="taro@example.jp"
                         aria-invalid={Boolean(step1Errors["co-email"])}
                         aria-describedby={step1Errors["co-email"] ? "co-email-error" : "co-email-hint"}
@@ -788,6 +933,7 @@ export function CheckoutDialog({
                         required
                         autoComplete="tel"
                         inputMode="tel"
+                        enterKeyHint="next"
                         placeholder="090-1234-5678"
                         aria-invalid={Boolean(step1Errors["co-phone"])}
                         aria-describedby={step1Errors["co-phone"] ? "co-phone-error" : "co-phone-hint"}
@@ -809,6 +955,7 @@ export function CheckoutDialog({
                         required
                         autoComplete="shipping postal-code"
                         inputMode="numeric"
+                        enterKeyHint="next"
                         maxLength={8}
                         placeholder="150-0002"
                         aria-invalid={Boolean(step1Errors["co-postal"])}
@@ -853,6 +1000,7 @@ export function CheckoutDialog({
                         type="text"
                         required
                         autoComplete="shipping address-line1"
+                        enterKeyHint="next"
                         placeholder="渋谷区神宮前3-12-5"
                         aria-invalid={Boolean(step1Errors["co-addr1"])}
                         aria-describedby={step1Errors["co-addr1"] ? "co-addr1-error" : undefined}
@@ -871,6 +1019,7 @@ export function CheckoutDialog({
                         id="co-addr2"
                         type="text"
                         autoComplete="shipping address-line2"
+                        enterKeyHint="done"
                         placeholder="パークサイド神宮前 302"
                         value={addressLine2}
                         onChange={(e) => setAddressLine2(e.target.value)}
@@ -1036,8 +1185,8 @@ export function CheckoutDialog({
                             onChange={() => handleSelectPaymentMethod("credit_card")}
                           />
                           <span>
-                            <span className="payment-option-title" style={{ display: "block" }}>クレジットカード決済</span>
-                            <span className="payment-option-sub">一括払い無料 ／ AMEX(15桁・4桁CID)・Diners(14桁)対応</span>
+                            <span className="payment-option-title" style={{ display: "block" }}>クレジットカード決済（トークン方式）</span>
+                            <span className="payment-option-sub">一括払い無料 ／ カード番号・CVV非保持トークン決済</span>
                           </span>
                         </span>
                         <span className="card-brands-row">
@@ -1049,34 +1198,36 @@ export function CheckoutDialog({
 
                       {paymentMethod === "credit_card" && (
                         <div className="payment-option-panel">
-                          {hasServerSavedCard && cardMetaReady && !cardFormExpanded ? (
+                          {usingVaultedCard ? (
                             <div style={{ paddingTop: "0.8rem" }}>
                               <div className="saved-card-box">
                                 <div>
-                                  <div className="eyebrow" style={{ color: "var(--accent-moss)" }}>SAVED CARD</div>
+                                  <div className="eyebrow" style={{ color: "var(--accent-moss)" }}>VAULTED PAYMENT TOKEN</div>
                                   <div className="mono" style={{ fontWeight: 600, fontSize: "14px", marginTop: "0.2rem" }}>
-                                    {cardMeta.brand || "クレジットカード"} •••• •••• •••• {cardDigitsOnly.slice(-4)}
+                                    {savedCardBrand || "クレジットカード"} •••• •••• •••• {savedCardLast4}
                                   </div>
                                   <div style={{ fontSize: "12px", color: "var(--ink-secondary)", marginTop: "0.2rem" }}>
                                     名義：{cardName} ／ 有効期限：<span className="mono">{cardExp}</span> ／ {installments}
                                   </div>
                                 </div>
                                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => setCardFormExpanded(true)}>
-                                  カードを変更
+                                  別のカードを使う
                                 </button>
                               </div>
                               <div className="field" style={{ marginTop: "0.75rem", maxWidth: "260px" }}>
                                 <label htmlFor="cc-csc-saved">
                                   セキュリティコード（{cardMeta.cscLength}桁） <span className="req-badge">必須</span>
                                 </label>
-                                <span className="field-hint">セキュリティコードは保存しないため都度ご入力ください</span>
+                                <span id="cc-csc-saved-hint" className="field-hint">セキュリティコードは非保持のため都度ご入力ください</span>
                                 <input
                                   id="cc-csc-saved"
                                   type="text"
                                   inputMode="numeric"
                                   autoComplete="cc-csc"
+                                  enterKeyHint="done"
                                   maxLength={cardMeta.cscLength}
                                   placeholder={cardMeta.cscLength === 4 ? "1234" : "123"}
+                                  aria-describedby="cc-csc-saved-hint"
                                   value={cardCsc}
                                   onChange={(e) => setCardCsc(e.target.value.replace(/\D/g, "").slice(0, cardMeta.cscLength))}
                                 />
@@ -1085,8 +1236,21 @@ export function CheckoutDialog({
                           ) : !cardFormExpanded ? (
                             <div style={{ paddingTop: "0.75rem" }}>
                               <p style={{ margin: "0 0 0.75rem", fontSize: "12.5px", color: "var(--ink-secondary)" }}>
-                                TLS 1.3暗号化通信で決済を承ります。セキュリティコード（CVV/CVC/CID）は一切保存しません。
+                                決済代行トークン方式により、カード番号およびセキュリティコード（CVV/CVC/CID）は当社データベースへ一切保存しません。
                               </p>
+                              {user && savedProfileLocked && savedCardLast4 && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  style={{ marginBottom: "0.6rem", marginRight: "0.5rem" }}
+                                  disabled={unlockingSaved}
+                                  onClick={handleUnlockSavedProfile}
+                                >
+                                  {unlockingSaved
+                                    ? "Google再認証中..."
+                                    : `Google再認証して登録カード（${savedCardBrand || "カード"} 末尾${savedCardLast4}）を使う`}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 id="open-credit-card-input-btn"
@@ -1105,13 +1269,14 @@ export function CheckoutDialog({
                                 <div className="field field-full">
                                   <label htmlFor="cc-number">カード番号 <span className="req-badge">必須</span></label>
                                   <span id="cc-number-hint" className="field-hint">
-                                    16桁の半角数字（AMEX 15桁 / Diners 14桁）
+                                    16桁の半角数字（AMEX 15桁 / Diners 14桁）— 決済時のみ一時トークン化されます
                                   </span>
                                   <input
                                     id="cc-number"
                                     type="text"
                                     autoComplete="cc-number"
                                     inputMode="numeric"
+                                    enterKeyHint="next"
                                     maxLength={19}
                                     required
                                     placeholder="4000 1234 5678 9012"
@@ -1128,8 +1293,10 @@ export function CheckoutDialog({
                                     id="cc-name"
                                     type="text"
                                     autoComplete="cc-name"
+                                    enterKeyHint="next"
                                     required
                                     placeholder="TARO YAMADA"
+                                    aria-describedby="cc-name-hint"
                                     value={cardName}
                                     onChange={(e) => setCardName(e.target.value)}
                                   />
@@ -1137,14 +1304,17 @@ export function CheckoutDialog({
 
                                 <div className="field">
                                   <label htmlFor="cc-exp">有効期限（MM/YY） <span className="req-badge">必須</span></label>
+                                  <span id="cc-exp-hint" className="field-hint">形式：月2桁/年2桁（例：08/29）</span>
                                   <input
                                     id="cc-exp"
                                     type="text"
                                     autoComplete="cc-exp"
                                     inputMode="numeric"
+                                    enterKeyHint="next"
                                     maxLength={5}
                                     required
                                     placeholder="08/29"
+                                    aria-describedby="cc-exp-hint"
                                     value={cardExp}
                                     onChange={(e) => setCardExp(formatCardExpiryDisplay(e.target.value))}
                                   />
@@ -1154,17 +1324,19 @@ export function CheckoutDialog({
                                   <label htmlFor="cc-csc">
                                     セキュリティコード（{cardMeta.cscLength}桁） <span className="req-badge">必須</span>
                                   </label>
-                                  <span className="field-hint">
-                                    {cardMeta.cscLength === 4 ? "AMEXカード表面の4桁" : "カード裏面の3桁"}（非保存）
+                                  <span id="cc-csc-hint" className="field-hint">
+                                    {cardMeta.cscLength === 4 ? "AMEXカード表面の4桁" : "カード裏面の3桁"}（完全非保存）
                                   </span>
                                   <input
                                     id="cc-csc"
                                     type="text"
                                     autoComplete="cc-csc"
                                     inputMode="numeric"
+                                    enterKeyHint="done"
                                     maxLength={cardMeta.cscLength}
                                     required
                                     placeholder={cardMeta.cscLength === 4 ? "1234" : "123"}
+                                    aria-describedby="cc-csc-hint"
                                     value={cardCsc}
                                     onChange={(e) => setCardCsc(e.target.value.replace(/\D/g, "").slice(0, cardMeta.cscLength))}
                                   />
@@ -1223,6 +1395,7 @@ export function CheckoutDialog({
                               type="tel"
                               required
                               inputMode="tel"
+                              enterKeyHint="done"
                               placeholder="090-1234-5678"
                               value={paypayPhone}
                               onChange={(e) => setPaypayPhone(e.target.value)}
@@ -1356,16 +1529,16 @@ export function CheckoutDialog({
                         style={{ width: "auto", marginTop: "0.2rem" }}
                       />
                       <span>
-                        <strong>今回のお届け先・お支払い設定をGoogleアカウントへ保存する（任意）</strong>
+                        <strong>今回のお届け先・決済トークン設定をGoogleアカウントへ保存する（任意）</strong>
                         <span style={{ display: "block", fontSize: "11.5px", color: "var(--ink-muted)" }}>
-                          カード番号は下4桁参照のみ保持し、セキュリティコード（CVV/CVC/CID）は一切保存しません。マイページからいつでも削除できます。
+                          カード番号・CVVは一切保存せず、決済代行トークン（末尾4桁参照）のみ保持します。次回呼び出し時はGoogle再認証が必要です。
                         </span>
                       </span>
                     </label>
                   )}
 
                   {errorMessage && (
-                    <div className="alert-box error" role="alert" style={{ marginTop: "1rem" }}>
+                    <div className="alert-box error" role="alert" aria-live="assertive" style={{ marginTop: "1rem" }}>
                       {errorMessage}
                     </div>
                   )}

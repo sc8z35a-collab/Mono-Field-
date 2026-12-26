@@ -3,8 +3,8 @@ import { CartDrawer } from "./components/CartDrawer";
 import { CookieDialog, type CookiePrefs } from "./components/CookieDialog";
 import { Footer } from "./components/Footer";
 import { Header } from "./components/Header";
-import { fetchAuthMe, fetchProducts, toggleWishlistApi } from "./lib/api";
-import { signInWithGoogleFirebase, signOutGoogleFirebase } from "./lib/firebaseAuth";
+import { clearMcpSessionCache, fetchAuthMe, fetchProducts, toggleWishlistApi } from "./lib/api";
+import { signInWithGoogleFirebase, signOutAllDevicesFirebase, signOutGoogleFirebase } from "./lib/firebaseAuth";
 import { clearCheckoutDraft, getEffectiveVariantPrice } from "./lib/format";
 import { initModernWebEnhancements } from "./lib/formA11y";
 import { saveSearchHistoryTerm } from "./lib/search";
@@ -66,6 +66,18 @@ const COUPONS_STORAGE_KEY = "monofield_coupons_v1";
 const LEGACY_RECENT_ORDERS_KEY = "monofield_recent_orders_v1";
 const COOKIE_PREFS_KEY = "monofield_cookie_prefs_v1";
 const FIRST_COUPON_USED_KEY = "monofield_first150_used_v1";
+const LOGOUT_BROADCAST_KEY = "monofield_logout_broadcast_v1";
+const PERSONAL_STORAGE_KEYS = [
+  CART_STORAGE_KEY,
+  COUPONS_STORAGE_KEY,
+  LEGACY_RECENT_ORDERS_KEY,
+  FIRST_COUPON_USED_KEY,
+  "monofield_search_history_v1",
+  "monofield_recent_viewed_v1",
+  "monofield_board_own_posts_v1",
+  "monofield_board_upvotes_v1",
+  "monofield_review_helpful_v1",
+] as const;
 const MAX_ITEM_QTY = 5;
 
 const VALID_LEGAL_SLUGS: LegalSlug[] = [
@@ -178,6 +190,31 @@ export function App() {
     setToast({ message, showCartAction });
   }, []);
 
+  const clearAllClientPersonalState = useCallback(() => {
+    clearCheckoutDraft();
+    clearMcpSessionCache();
+    try {
+      for (const key of PERSONAL_STORAGE_KEYS) {
+        localStorage.removeItem(key);
+      }
+    } catch {
+      // ignore
+    }
+    setUser(null);
+    setWishlistIds([]);
+    setSavedCheckout(null);
+    setCart([]);
+    setBuyNowItem(null);
+    setLastRemovedItem(null);
+    setAcquiredCoupons([]);
+    setAppliedCoupon(null);
+    setServerFirstEligible(true);
+    setLocalFirstUsed(false);
+    setCartOpen(false);
+    setCheckoutOpen(false);
+    setAuthError("");
+  }, []);
+
   // Purge legacy localStorage PII order cache on load
   useEffect(() => {
     try {
@@ -187,20 +224,22 @@ export function App() {
     }
   }, []);
 
-  // Cross-tab synchronization for cart, coupons, and cookie preferences
+  // Cross-tab synchronization for cart, coupons, cookie preferences, and full logout wipe
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === CART_STORAGE_KEY && e.newValue) {
+      if (e.key === LOGOUT_BROADCAST_KEY && e.newValue) {
+        clearAllClientPersonalState();
+      } else if (e.key === CART_STORAGE_KEY) {
         try {
-          setCart(JSON.parse(e.newValue) as CartItem[]);
+          setCart(e.newValue ? (JSON.parse(e.newValue) as CartItem[]) : []);
         } catch {
-          // ignore
+          setCart([]);
         }
-      } else if (e.key === COUPONS_STORAGE_KEY && e.newValue) {
+      } else if (e.key === COUPONS_STORAGE_KEY) {
         try {
-          setAcquiredCoupons(JSON.parse(e.newValue) as string[]);
+          setAcquiredCoupons(e.newValue ? (JSON.parse(e.newValue) as string[]) : []);
         } catch {
-          // ignore
+          setAcquiredCoupons([]);
         }
       } else if (e.key === COOKIE_PREFS_KEY && e.newValue) {
         try {
@@ -214,7 +253,7 @@ export function App() {
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, []);
+  }, [clearAllClientPersonalState]);
 
   useEffect(() => {
     document.documentElement.dataset.museMode = museMode ? "on" : "off";
@@ -379,7 +418,7 @@ export function App() {
       updateMetaDescription("製品仕様・安全確認・サービス改善要望をオープンにやり取りできるMono FIELD公式の社外掲示板。");
     } else if (path === "/muse") {
       document.title = "Museモード・MCPサーバー接続ガイド | Mono FIELD";
-      updateMetaDescription("Meta Muse等のAIエージェント向け低トークンUI（Museモード）およびリモートMCPサーバー（v2.4.0）の接続仕様。");
+      updateMetaDescription("Meta Muse等のAIエージェント向け低トークンUI（Museモード）および認証必須・スコープ分離対応リモートMCPサーバー（v2.5.0）の接続仕様。");
     } else if (path.startsWith("/products/")) {
       const slugOrId = decodeURIComponent(path.replace("/products/", "").replace(/\/$/, ""));
       const found = products.find((p) => p.slug === slugOrId || p.id === slugOrId || p.sku === slugOrId);
@@ -526,14 +565,30 @@ export function App() {
 
   const handleLogout = async () => {
     await signOutGoogleFirebase();
-    clearCheckoutDraft();
-    setUser(null);
-    setWishlistIds([]);
-    setSavedCheckout(null);
-    setAppliedCoupon((prev) => (prev && (prev.code === "MEMBER3" || prev.code === "FIRST150") ? null : prev));
-    setAuthError("");
-    showToast("ログアウトし、画面上のアカウント情報をクリアしました。");
-    if (path === "/account") {
+    clearAllClientPersonalState();
+    try {
+      localStorage.setItem(LOGOUT_BROADCAST_KEY, String(Date.now()));
+      localStorage.removeItem(LOGOUT_BROADCAST_KEY);
+    } catch {
+      // ignore
+    }
+    showToast("ログアウトし、個人情報・カート・クーポン・ポイントをすべてクリアしました。");
+    if (path === "/account" || path === "/checkout") {
+      navigate("/");
+    }
+  };
+
+  const handleLogoutAllDevices = async () => {
+    await signOutAllDevicesFirebase();
+    clearAllClientPersonalState();
+    try {
+      localStorage.setItem(LOGOUT_BROADCAST_KEY, String(Date.now()));
+      localStorage.removeItem(LOGOUT_BROADCAST_KEY);
+    } catch {
+      // ignore
+    }
+    showToast("全端末のログインセッションを失効し、端末上のデータをすべてクリアしました。");
+    if (path === "/account" || path === "/checkout") {
       navigate("/");
     }
   };
@@ -886,6 +941,7 @@ export function App() {
           onNavigate={navigate}
           onGoogleLogin={handleGoogleLogin}
           onLogout={handleLogout}
+          onLogoutAllDevices={handleLogoutAllDevices}
           onRefreshAuth={refreshAuth}
           onSavedCheckoutChanged={setSavedCheckout}
           onToggleWishlist={handleToggleWishlist}

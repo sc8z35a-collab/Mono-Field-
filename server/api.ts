@@ -11,6 +11,7 @@ import {
 import {
   dispatchOrderOfficialEmails,
   dispatchRmaStatusEmail,
+  dispatchSystemSecurityEmail,
   getEmailsForOrders,
   type MailEnv,
   type StoredOrderEmail,
@@ -21,7 +22,10 @@ import {
   checkRateLimit,
   getBusinessSafeDueDateJst,
   getClientIp,
+  isAuthorizedTestRequest,
   isBusinessDayJst,
+  maskIpPrefix,
+  parseDeviceLabel,
   verifyCsrfOrigin,
   writeAuditLog,
 } from "./security";
@@ -29,6 +33,7 @@ import {
   calculateShippingFee,
   canonicalizeEmail,
   detectCardBrand as detectCardBrandSpec,
+  detectPublicPiiLeakage,
   detectReviewProhibitedContent,
   generateHighEntropyCode,
   getShippingScheduleJst,
@@ -64,6 +69,8 @@ export interface ApiEnv extends MailEnv, AdminEnv {
   GOOGLE_CLIENT_SECRET?: string;
   ADMIN_PASSWORD?: string;
   STRIPE_SECRET_KEY?: string;
+  TEST_MODE?: string;
+  TEST_MODE_SECRET?: string;
 }
 
 const DEFAULT_FIREBASE_PROJECT_ID = "advance-crossbar-zvdpx";
@@ -141,6 +148,9 @@ interface SavedCheckoutRow {
   address_line2: string;
   delivery_time: string;
   payment_method: string;
+  payment_token?: string;
+  card_brand?: string;
+  card_last4?: string;
   card_number: string;
   card_name: string;
   card_exp: string;
@@ -154,6 +164,8 @@ interface SavedCheckoutRow {
 interface OrderRow {
   order_number: string;
   idempotency_key?: string | null;
+  idempotency_hash?: string | null;
+  is_test?: number;
   status: string;
   status_label: string;
   payment_status?: string;
@@ -232,6 +244,7 @@ interface CreateOrderInput {
   saveProfile?: boolean;
   payment: {
     method: "credit_card" | "paypay" | "bank_transfer" | "konbini";
+    paymentToken?: string;
     cardNumber?: string;
     cardName?: string;
     cardExp?: string;
@@ -263,7 +276,9 @@ const KONBINI_FEE = 220;
 const MAX_ITEM_QUANTITY = 5;
 const POINTS_YEN_PER_POINT = 50;
 const SESSION_COOKIE_NAME = "mf_session";
-const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
+const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days absolute session expiration
+const SESSION_IDLE_TIMEOUT_MS = 1000 * 60 * 60 * 24; // 24 hours idle expiration
+const REAUTH_WINDOW_MS = 1000 * 60 * 10; // 10 minutes step-up re-authentication window
 
 export function baseHeaders(extra?: Record<string, string>): Headers {
   const h = new Headers({
@@ -467,7 +482,43 @@ async function verifyFirebaseIdToken(
   return claims;
 }
 
-async function getSessionUser(request: Request, env: ApiEnv): Promise<UserRow | null> {
+interface SessionContext {
+  user: UserRow;
+  authMethod: "session" | "mcp_token";
+  sessionTokenHash: string | null;
+  reauthVerifiedAt: string | null;
+  sessionExpiresAt: number | null;
+  scopes: string[];
+}
+
+function isReauthFresh(ctx: SessionContext | null): boolean {
+  if (!ctx || ctx.authMethod !== "session" || !ctx.reauthVerifiedAt) return false;
+  const ts = Date.parse(ctx.reauthVerifiedAt);
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() - ts <= REAUTH_WINDOW_MS;
+}
+
+function getReauthExpiresAtIso(reauthVerifiedAt: string | null): string | null {
+  if (!reauthVerifiedAt) return null;
+  const ts = Date.parse(reauthVerifiedAt);
+  if (!Number.isFinite(ts)) return null;
+  const exp = ts + REAUTH_WINDOW_MS;
+  if (exp <= Date.now()) return null;
+  return new Date(exp + 9 * 60 * 60 * 1000).toISOString().replace("Z", "+09:00");
+}
+
+function reauthRequiredResponse(): Response {
+  return jsonResponse(
+    {
+      error: "保存済み個人情報・決済情報の閲覧や変更、アカウント操作には直近10分以内のGoogle再認証が必要です。",
+      code: "REAUTH_REQUIRED",
+      reauthRequired: true,
+    },
+    403
+  );
+}
+
+async function getSessionContext(request: Request, env: ApiEnv): Promise<SessionContext | null> {
   // 1. Check Authorization: Bearer <token> (for authenticated MCP / API clients)
   const authHeader = request.headers.get("Authorization") || "";
   if (authHeader.toLowerCase().startsWith("bearer ")) {
@@ -475,32 +526,91 @@ async function getSessionUser(request: Request, env: ApiEnv): Promise<UserRow | 
     if (rawBearer) {
       const tokenHash = await sha256Hex(rawBearer);
       const row = await env.DB.prepare(`
-        SELECT u.*
+        SELECT u.*, t.scopes AS mcp_scopes, t.expires_at AS mcp_expires_at, t.revoked_at AS mcp_revoked_at
         FROM mcp_api_tokens t
         INNER JOIN users u ON u.id = t.user_id
-        WHERE t.token_hash = ?
+        WHERE t.token_hash = ? AND u.deleted_at IS NULL
       `)
         .bind(tokenHash)
-        .first<UserRow>();
-      if (row) return row;
+        .first<UserRow & { mcp_scopes?: string; mcp_expires_at?: string | null; mcp_revoked_at?: string | null }>();
+      if (row) {
+        if (row.mcp_revoked_at) return null;
+        if (row.mcp_expires_at && Date.parse(row.mcp_expires_at) <= Date.now()) return null;
+        const scopes = (row.mcp_scopes || "read")
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        return {
+          user: row,
+          authMethod: "mcp_token",
+          sessionTokenHash: null,
+          reauthVerifiedAt: null,
+          sessionExpiresAt: row.mcp_expires_at ? Date.parse(row.mcp_expires_at) : null,
+          scopes: scopes.length > 0 ? scopes : ["read"],
+        };
+      }
     }
+    return null;
   }
 
-  // 2. Check session cookie
+  // 2. Check session cookie (enforce absolute TTL, idle timeout, and server-side revocation)
   const cookies = parseCookies(request);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken) return null;
   const tokenHash = await sha256Hex(rawToken);
   const nowMs = Date.now();
   const row = await env.DB.prepare(`
-    SELECT u.*
+    SELECT u.*, s.expires_at AS sess_expires_at, s.last_seen_at AS sess_last_seen_at,
+           s.reauth_verified_at AS sess_reauth_verified_at, s.revoked_at AS sess_revoked_at
     FROM sessions s
     INNER JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ? AND s.expires_at > ?
+    WHERE s.token_hash = ? AND s.expires_at > ? AND s.revoked_at IS NULL AND u.deleted_at IS NULL
   `)
     .bind(tokenHash, nowMs)
-    .first<UserRow>();
-  return row || null;
+    .first<
+      UserRow & {
+        sess_expires_at: number;
+        sess_last_seen_at?: string | null;
+        sess_reauth_verified_at?: string | null;
+        sess_revoked_at?: string | null;
+      }
+    >();
+  if (!row) return null;
+
+  // Enforce 24h idle timeout
+  if (row.sess_last_seen_at) {
+    const lastSeenMs = Date.parse(row.sess_last_seen_at);
+    if (Number.isFinite(lastSeenMs) && nowMs - lastSeenMs > SESSION_IDLE_TIMEOUT_MS) {
+      await env.DB.prepare("UPDATE sessions SET revoked_at = ? WHERE token_hash = ?")
+        .bind(getJstDateParts().isoTimestamp, tokenHash)
+        .run()
+        .catch(() => {});
+      return null;
+    }
+  }
+
+  // Refresh sliding last_seen_at timestamp (throttled to >60s delta to avoid write amplification)
+  const lastSeenMs = row.sess_last_seen_at ? Date.parse(row.sess_last_seen_at) : 0;
+  if (!lastSeenMs || nowMs - lastSeenMs > 60_000) {
+    await env.DB.prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?")
+      .bind(getJstDateParts().isoTimestamp, tokenHash)
+      .run()
+      .catch(() => {});
+  }
+
+  return {
+    user: row,
+    authMethod: "session",
+    sessionTokenHash: tokenHash,
+    reauthVerifiedAt: row.sess_reauth_verified_at || null,
+    sessionExpiresAt: row.sess_expires_at,
+    scopes: ["read", "write"],
+  };
+}
+
+async function getSessionUser(request: Request, env: ApiEnv): Promise<UserRow | null> {
+  const ctx = await getSessionContext(request, env);
+  return ctx?.user || null;
 }
 
 async function checkDuplicateAndCooldown(
@@ -548,9 +658,71 @@ async function checkDuplicateAndCooldown(
   }
 }
 
-function formatSavedCheckout(row: SavedCheckoutRow | null) {
+function maskPiiName(raw: string): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  if (s.length <= 1) return "*";
+  return `${s[0]}${"*".repeat(Math.min(4, s.length - 1))}`;
+}
+
+function maskPiiPhone(raw: string): string {
+  const digits = (raw || "").replace(/\D/g, "");
+  if (digits.length < 7) return raw ? "***-****-****" : "";
+  return `${digits.slice(0, 3)}-****-${digits.slice(-4)}`;
+}
+
+function maskPiiEmail(raw: string): string {
+  const s = (raw || "").trim();
+  const at = s.indexOf("@");
+  if (at <= 1) return s ? "***" : "";
+  return `${s.slice(0, 2)}***${s.slice(at)}`;
+}
+
+function maskPiiPostal(raw: string): string {
+  const d = (raw || "").replace(/\D/g, "");
+  if (d.length !== 7) return raw ? "***-****" : "";
+  return `${d.slice(0, 3)}-****`;
+}
+
+function formatSavedCheckout(row: SavedCheckoutRow | null, options?: { reveal?: boolean }) {
   if (!row) return null;
+  const reveal = options?.reveal === true;
+  const last4 = (row.card_last4 || "").replace(/\D/g, "").slice(-4);
+  const brand = row.card_brand || "";
+  const hasPaymentToken = Boolean(row.payment_token && last4.length === 4);
+  const cardMasked = last4.length === 4 ? `${brand ? `${brand} ` : ""}•••• •••• •••• ${last4}` : "";
+
+  if (!reveal) {
+    return {
+      locked: true,
+      customerName: maskPiiName(row.customer_name || ""),
+      customerKana: row.customer_kana ? "***" : "",
+      customerEmail: maskPiiEmail(row.customer_email || ""),
+      customerPhone: maskPiiPhone(row.customer_phone || ""),
+      postalCode: maskPiiPostal(row.postal_code || ""),
+      prefecture: row.prefecture || "",
+      addressLine1: row.address_line1 ? `${row.address_line1.slice(0, 3)}***（再認証後に表示）` : "",
+      addressLine2: row.address_line2 ? "***" : "",
+      deliveryTime: row.delivery_time || "指定なし（最短お届け）",
+      paymentMethod: (row.payment_method || "credit_card") as "credit_card" | "paypay" | "bank_transfer" | "konbini",
+      hasPaymentToken,
+      paymentToken: "",
+      cardBrand: brand,
+      cardLast4: last4,
+      cardMasked,
+      cardNumber: "",
+      cardName: row.card_name ? maskPiiName(row.card_name) : "",
+      cardExp: row.card_exp ? "••/••" : "",
+      cardCsc: "",
+      cardInstallments: row.card_installments || "一括払い",
+      paypayPhone: maskPiiPhone(row.paypay_phone || ""),
+      konbiniStore: row.konbini_store || "",
+      updatedAt: row.updated_at || "",
+    };
+  }
+
   return {
+    locked: false,
     customerName: row.customer_name || "",
     customerKana: row.customer_kana || "",
     customerEmail: row.customer_email || "",
@@ -561,10 +733,15 @@ function formatSavedCheckout(row: SavedCheckoutRow | null) {
     addressLine2: row.address_line2 || "",
     deliveryTime: row.delivery_time || "指定なし（最短お届け）",
     paymentMethod: (row.payment_method || "credit_card") as "credit_card" | "paypay" | "bank_transfer" | "konbini",
-    cardNumber: row.card_number || "",
+    hasPaymentToken,
+    paymentToken: row.payment_token || "",
+    cardBrand: brand,
+    cardLast4: last4,
+    cardMasked,
+    // Raw PAN & CVV/CVC are NEVER persisted or returned by Mono FIELD
+    cardNumber: "",
     cardName: row.card_name || "",
     cardExp: row.card_exp || "",
-    // Security Code (CVV/CVC) is NEVER persisted or returned from server storage
     cardCsc: "",
     cardInstallments: row.card_installments || "一括払い",
     paypayPhone: row.paypay_phone || "",
@@ -573,29 +750,154 @@ function formatSavedCheckout(row: SavedCheckoutRow | null) {
   };
 }
 
-async function getSavedCheckoutForUser(env: ApiEnv, userId: string) {
+async function getSavedCheckoutForUser(env: ApiEnv, userId: string, options?: { reveal?: boolean }) {
   const row = await env.DB.prepare("SELECT * FROM user_saved_checkout WHERE user_id = ?")
     .bind(userId)
     .first<SavedCheckoutRow>();
-  return formatSavedCheckout(row || null);
+  return formatSavedCheckout(row || null, options);
+}
+
+/**
+ * Validates raw card fields in-memory and issues an opaque payment gateway token (`tok_mf_...` or `pm_mf_...`).
+ * Raw PAN and CVV/CSC are NEVER written to D1 or logs.
+ */
+async function tokenizeCardInMemory(
+  env: ApiEnv,
+  input: {
+    cardNumber: string;
+    cardName: string;
+    cardExp: string;
+    cardCsc: string;
+    vault?: boolean;
+    userId?: string | null;
+  }
+): Promise<
+  | {
+      ok: true;
+      token: string;
+      tokenType: "single_use" | "vault";
+      brand: string;
+      last4: string;
+      maskedNumber: string;
+      expMonth: number;
+      expYear: number;
+      expiry: string;
+      holderName: string;
+      cscLength: number;
+      expiresAt: number;
+    }
+  | { ok: false; error: string; field: string }
+> {
+  const rawDigits = (input.cardNumber || "").replace(/[\s-]/g, "");
+  const rawExp = (input.cardExp || "").trim();
+  const rawCsc = (input.cardCsc || "").trim();
+  const holderName = (input.cardName || "").trim();
+
+  const brandSpec = detectCardBrandSpec(rawDigits);
+  if (!/^\d{14,16}$/.test(rawDigits) || !brandSpec.expectedLengths.includes(rawDigits.length)) {
+    return {
+      ok: false,
+      error: "カード番号の桁数が正しくありません（VISA/Mastercard/JCBは16桁、AMEXは15桁、Diners Clubは14桁の半角数字）。",
+      field: "payment.cardNumber",
+    };
+  }
+  if (!isValidLuhn(rawDigits)) {
+    return {
+      ok: false,
+      error: "カード番号のチェックデジット（Luhn検証）に一致しません。入力番号をご確認ください。",
+      field: "payment.cardNumber",
+    };
+  }
+  const expCheck = validateCardExpiry(rawExp);
+  if (!expCheck.ok || !expCheck.normalized) {
+    return { ok: false, error: expCheck.reason || "有効期限が正しくありません。", field: "payment.cardExp" };
+  }
+  const cscRe = brandSpec.cscLength === 4 ? /^\d{4}$/ : /^\d{3}$/;
+  if (!cscRe.test(rawCsc)) {
+    return {
+      ok: false,
+      error:
+        brandSpec.cscLength === 4
+          ? "American Expressのセキュリティコード（CID）は4桁の半角数字で入力してください。"
+          : "セキュリティコード（CVV/CVC）は3桁の半角数字で入力してください。",
+      field: "payment.cardCsc",
+    };
+  }
+  if (!isValidCardholderName(holderName)) {
+    return {
+      ok: false,
+      error: "カード名義人は半角英字（例：TARO YAMADA）またはカタカナで入力してください（ひらがな・絵文字不可）。",
+      field: "payment.cardName",
+    };
+  }
+
+  const [mmStr, yyStr] = expCheck.normalized.split("/");
+  const expMonth = Number(mmStr);
+  const expYear = 2000 + Number(yyStr);
+  const last4 = rawDigits.slice(-4);
+  const fingerprintHash = await sha256Hex(`mf-card-fp:${rawDigits}:${expCheck.normalized}`);
+  const tokenType: "single_use" | "vault" = input.vault ? "vault" : "single_use";
+  const prefix = tokenType === "vault" ? "pm_mf_" : "tok_mf_";
+  const token = `${prefix}${randomBase64Url(24)}`;
+  const ttlMs = tokenType === "vault" ? 1000 * 60 * 60 * 24 * 365 : 1000 * 60 * 15;
+  const expiresAt = Date.now() + ttlMs;
+  const nowJst = getJstDateParts().isoTimestamp;
+
+  await env.DB.prepare(`
+    INSERT INTO payment_tokens (
+      token, token_type, user_id, brand, last4, exp_month, exp_year,
+      holder_name, fingerprint_hash, used_order_number, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+  `)
+    .bind(
+      token,
+      tokenType,
+      input.userId || null,
+      brandSpec.brand,
+      last4,
+      expMonth,
+      expYear,
+      holderName,
+      fingerprintHash,
+      expiresAt,
+      nowJst
+    )
+    .run();
+
+  return {
+    ok: true,
+    token,
+    tokenType,
+    brand: brandSpec.brand,
+    last4,
+    maskedNumber: `•••• •••• •••• ${last4}`,
+    expMonth,
+    expYear,
+    expiry: expCheck.normalized,
+    holderName,
+    cscLength: brandSpec.cscLength,
+    expiresAt,
+  };
 }
 
 async function reconcileUserPoints(env: ApiEnv, user: UserRow): Promise<number> {
   try {
     const emailLower = user.email.toLowerCase();
-    // 1. Link any past guest orders matching the user's email
+    // 1. Link any past production guest orders matching the user's email
     await env.DB.prepare(
-      "UPDATE orders SET user_id = ? WHERE user_id IS NULL AND LOWER(customer_email) = ?"
+      "UPDATE orders SET user_id = ? WHERE user_id IS NULL AND LOWER(customer_email) = ? AND COALESCE(is_test, 0) = 0"
     )
       .bind(user.id, emailLower)
       .run();
 
-    // 2. Find any active (non-cancelled/non-refunded) orders belonging to this user that lack a point_transactions credit
+    // 2. Credit ONLY genuinely paid/captured production orders (NEVER unpaid awaiting_bank_transfer/awaiting_konbini, failed, cancelled, refunded, or chargeback_lost!)
     const uncredited = await env.DB.prepare(`
-      SELECT o.order_number, o.subtotal, o.discount, o.points_earned, o.created_at
+      SELECT o.order_number, o.subtotal, o.discount, o.points_used, o.points_earned, o.created_at
       FROM orders o
       WHERE (o.user_id = ? OR LOWER(o.customer_email) = ?)
-        AND o.status NOT IN ('cancelled', 'refunded')
+        AND COALESCE(o.is_test, 0) = 0
+        AND o.status IN ('paid', 'preparing', 'shipped', 'delivered')
+        AND COALESCE(o.payment_status, 'captured') = 'captured'
         AND NOT EXISTS (
           SELECT 1 FROM point_transactions pt
           WHERE pt.user_id = ? AND pt.order_number = o.order_number AND pt.points_delta > 0
@@ -606,12 +908,15 @@ async function reconcileUserPoints(env: ApiEnv, user: UserRow): Promise<number> 
         order_number: string;
         subtotal: number;
         discount: number;
+        points_used: number | null;
         points_earned: number | null;
         created_at: string;
       }>();
 
     for (const row of uncredited.results || []) {
-      const pts = Number(row.points_earned ?? calculatePoints(row.subtotal - row.discount));
+      const pts = Number(
+        row.points_earned ?? calculatePoints(Math.max(0, row.subtotal - row.discount - Number(row.points_used || 0)))
+      );
       if (pts > 0) {
         await env.DB.prepare(
           "INSERT INTO point_transactions (user_id, order_number, points_delta, reason, created_at) VALUES (?, ?, ?, ?, ?)"
@@ -620,7 +925,7 @@ async function reconcileUserPoints(env: ApiEnv, user: UserRow): Promise<number> 
             user.id,
             row.order_number,
             pts,
-            "ご注文購入ポイント付与（50円につき1pt）",
+            "ご注文購入ポイント確定付与（50円につき1pt）",
             row.created_at
           )
           .run();
@@ -635,9 +940,12 @@ async function reconcileUserPoints(env: ApiEnv, user: UserRow): Promise<number> 
       .first<{ bal: number }>();
     const authoritativePoints = Math.max(0, Number(sumRow?.bal ?? 0));
 
-    // Synchronize first_coupon_used strictly from committed non-cancelled orders (so failed/aborted attempts never burn FIRST150)
+    // Synchronize first_coupon_used strictly from committed non-cancelled production orders
     const orderCntRow = await env.DB.prepare(
-      "SELECT COUNT(*) AS cnt FROM orders WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) = ?)"
+      `SELECT COUNT(*) AS cnt FROM orders
+       WHERE COALESCE(is_test, 0) = 0
+         AND status NOT IN ('cancelled', 'payment_failed', 'chargeback_lost')
+         AND (user_id = ? OR LOWER(customer_email) = ?)`
     )
       .bind(user.id, emailLower)
       .first<{ cnt: number }>();
@@ -692,12 +1000,15 @@ async function isFirstOrderCouponEligible(
     }
   }
 
-  // 2. Check existing orders (by user_id, exact email, or canonical email match)
+  // 2. Check existing production orders (by user_id, exact email, or canonical email match)
   if (user) {
     if (user.first_coupon_used === 1) return false;
     const ph = uniqueEmails.map(() => "?").join(",");
     const prior = await env.DB.prepare(
-      `SELECT COUNT(*) AS cnt FROM orders WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) IN (${ph}))`
+      `SELECT COUNT(*) AS cnt FROM orders
+       WHERE COALESCE(is_test, 0) = 0
+         AND status NOT IN ('cancelled', 'payment_failed')
+         AND (user_id = ? OR LOWER(customer_email) IN (${ph}))`
     )
       .bind(user.id, ...uniqueEmails)
       .first<{ cnt: number }>();
@@ -706,7 +1017,10 @@ async function isFirstOrderCouponEligible(
 
   if (canonicalEmails.length > 0) {
     const recent = await env.DB.prepare(
-      "SELECT customer_email FROM orders WHERE status != 'cancelled' OR UPPER(COALESCE(coupon_code, '')) = 'FIRST150' ORDER BY created_at DESC LIMIT 500"
+      `SELECT customer_email FROM orders
+       WHERE COALESCE(is_test, 0) = 0
+         AND (status NOT IN ('cancelled', 'payment_failed') OR UPPER(COALESCE(coupon_code, '')) = 'FIRST150')
+       ORDER BY created_at DESC LIMIT 500`
     ).all<{ customer_email: string }>();
     const canonSet = new Set(canonicalEmails);
     for (const row of recent.results || []) {
@@ -1229,8 +1543,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     // 0. REAL GOOGLE ACCOUNT SIGN-IN (Firebase Auth ID Token -> D1 Session)
     // =========================================================================
     if (method === "GET" && path === "/api/auth/me") {
-      const user = await getSessionUser(request, env);
-      if (!user) {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) {
         return jsonResponse({
           authenticated: false,
           user: null,
@@ -1238,15 +1552,19 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           firstCouponEligible: true,
           googleConfigured: true,
           savedCheckout: null,
+          session: null,
         });
       }
+      const user = ctx.user;
       const syncedPoints = await reconcileUserPoints(env, user);
+      const reauthVerified = isReauthFresh(ctx);
       const [wl, eligible, savedCheckout] = await Promise.all([
         env.DB.prepare("SELECT product_id FROM wishlist WHERE user_id = ?")
           .bind(user.id)
           .all<{ product_id: string }>(),
         isFirstOrderCouponEligible(env, user),
-        getSavedCheckoutForUser(env, user.id),
+        // Always return MASKED saved checkout summary on /api/auth/me — full PII requires explicit step-up reveal!
+        getSavedCheckoutForUser(env, user.id, { reveal: false }),
       ]);
 
       return jsonResponse({
@@ -1264,10 +1582,24 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         firstCouponEligible: eligible,
         googleConfigured: true,
         savedCheckout,
+        session: {
+          expiresAt: ctx.sessionExpiresAt,
+          reauthVerified,
+          reauthExpiresAt: getReauthExpiresAtIso(ctx.reauthVerifiedAt),
+        },
       });
     }
 
     if (method === "POST" && path === "/api/auth/firebase") {
+      const rl = await checkRateLimit(env.DB, `auth_login:${ip}`, 20, 300);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "ログイン試行が短時間に集中しています。しばらく待ってから再度お試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
+
       const body = (await request.json()) as { idToken?: string };
       const idToken = (body.idToken || "").trim();
       if (!idToken) {
@@ -1291,19 +1623,20 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const normalizedEmail = claims.email.toLowerCase();
       const displayName = claims.name || normalizedEmail.split("@")[0];
 
-      const existingByEmail = await env.DB.prepare("SELECT id FROM users WHERE LOWER(email) = ?")
+      const existingByEmail = await env.DB.prepare("SELECT id, deleted_at FROM users WHERE LOWER(email) = ?")
         .bind(normalizedEmail)
-        .first<{ id: string }>();
+        .first<{ id: string; deleted_at?: string | null }>();
       const userId = existingByEmail?.id || claims.sub;
 
       await env.DB.prepare(`
-        INSERT INTO users (id, email, name, picture, points, first_coupon_used, created_at, last_login_at)
-        VALUES (?, ?, ?, ?, 0, 0, ?, ?)
+        INSERT INTO users (id, email, name, picture, points, first_coupon_used, created_at, last_login_at, deleted_at)
+        VALUES (?, ?, ?, ?, 0, 0, ?, ?, NULL)
         ON CONFLICT(id) DO UPDATE SET
           email = excluded.email,
           name = excluded.name,
           picture = excluded.picture,
-          last_login_at = excluded.last_login_at
+          last_login_at = excluded.last_login_at,
+          deleted_at = NULL
       `)
         .bind(userId, normalizedEmail, displayName, claims.picture || null, nowJst, nowJst)
         .run();
@@ -1313,21 +1646,69 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .first<UserRow>();
       const syncedPoints = savedUser ? await reconcileUserPoints(env, savedUser) : 0;
 
+      const deviceLabel = parseDeviceLabel(request.headers.get("User-Agent"));
+      const ipPrefix = maskIpPrefix(ip);
+
+      // Detect login from a new device or network subnet for security alert email
+      const priorMatchingDevice = await env.DB.prepare(
+        "SELECT 1 AS ok FROM sessions WHERE user_id = ? AND device_label = ? AND ip_prefix = ? LIMIT 1"
+      )
+        .bind(userId, deviceLabel, ipPrefix)
+        .first<{ ok: number }>()
+        .catch(() => null);
+
       const rawSessionToken = randomBase64Url(32);
       const tokenHash = await sha256Hex(rawSessionToken);
       const expiresAt = Date.now() + SESSION_MAX_AGE_SECONDS * 1000;
 
+      // Note: reauth_verified_at starts NULL so saved PII/payment info requires explicit step-up re-authentication
       await env.DB.prepare(
-        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)"
+        `INSERT INTO sessions (token_hash, user_id, expires_at, created_at, last_seen_at, reauth_verified_at, device_label, ip_prefix, revoked_at)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL)`
       )
-        .bind(tokenHash, userId, expiresAt, nowJst)
+        .bind(tokenHash, userId, expiresAt, nowJst, nowJst, deviceLabel, ipPrefix)
         .run();
+
+      await writeAuditLog(env.DB, {
+        actor: userId,
+        actorType: "customer",
+        action: "auth.login",
+        resourceType: "session",
+        resourceId: tokenHash.slice(0, 12),
+        ipAddress: ip,
+        detail: { deviceLabel, newDevice: !priorMatchingDevice },
+      });
+
+      if (!priorMatchingDevice) {
+        await dispatchSystemSecurityEmail(
+          env,
+          {
+            userId,
+            emailType: "security_login_new_device",
+            toAddress: normalizedEmail,
+            subject: "【Mono FIELD】新しい端末・環境からのログイン通知",
+            textBody: [
+              `${displayName} 様`,
+              "",
+              "お客様のMono FIELDアカウントに新しい端末またはネットワークからGoogleログインが行われました。",
+              `・ログイン日時：${nowJst}`,
+              `・端末環境：${deviceLabel}`,
+              `・ネットワーク帯域：${ipPrefix}`,
+              "",
+              "ご自身の操作である場合はそのままご利用いただけます。",
+              "身に覚えがない場合は、直ちにマイページの「ログイン端末・セキュリティ」から全端末ログアウトを実行のうえ、Googleアカウントのパスワード変更および2段階認証の確認を行ってください。",
+              "https://mono-field.pages.dev/account?tab=privacy",
+            ].join("\n"),
+          },
+          nowJst
+        );
+      }
 
       const [wl, savedCheckout] = await Promise.all([
         env.DB.prepare("SELECT product_id FROM wishlist WHERE user_id = ?")
           .bind(userId)
           .all<{ product_id: string }>(),
-        getSavedCheckoutForUser(env, userId),
+        getSavedCheckoutForUser(env, userId, { reveal: false }),
       ]);
       const eligible = await isFirstOrderCouponEligible(env, savedUser || null);
 
@@ -1349,6 +1730,11 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           firstCouponEligible: eligible,
           googleConfigured: true,
           savedCheckout,
+          session: {
+            expiresAt,
+            reauthVerified: false,
+            reauthExpiresAt: null,
+          },
         },
         200,
         {
@@ -1357,11 +1743,99 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       );
     }
 
+    // Step-Up Re-Authentication (Required before viewing/editing saved PII, payment vault, export, deletion, or issuing write-scoped MCP tokens)
+    if (method === "POST" && path === "/api/auth/reauth") {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx || ctx.authMethod !== "session" || !ctx.sessionTokenHash) {
+        return jsonResponse({ error: "再認証を行うにはまずGoogleアカウントでログインしてください。" }, 401);
+      }
+      const rl = await checkRateLimit(env.DB, `auth_reauth:${ctx.user.id}`, 10, 300);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "再認証の試行回数が上限に達しました。しばらく時間をおいてお試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
+
+      const body = (await request.json().catch(() => ({}))) as { idToken?: string };
+      const idToken = (body.idToken || "").trim();
+      if (!idToken) {
+        return jsonResponse({ error: "Google再認証トークンが送信されませんでした。" }, 400);
+      }
+
+      let claims: VerifiedFirebaseClaims;
+      try {
+        claims = await verifyFirebaseIdToken(idToken, firebaseProjectId);
+      } catch {
+        return jsonResponse({ error: "Google再認証の検証に失敗しました。再度お試しください。" }, 401);
+      }
+
+      if (claims.email.toLowerCase() !== ctx.user.email.toLowerCase()) {
+        return jsonResponse(
+          { error: "現在ログイン中のGoogleアカウントと異なるアカウントで認証されました。同一のアカウントで再認証してください。" },
+          403
+        );
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (nowSec - claims.iat > 600) {
+        return jsonResponse({ error: "再認証トークンの有効期限が古いため、再度Google認証を行ってください。" }, 401);
+      }
+
+      const nowJst = getJstDateParts().isoTimestamp;
+      await env.DB.prepare("UPDATE sessions SET reauth_verified_at = ?, last_seen_at = ? WHERE token_hash = ?")
+        .bind(nowJst, nowJst, ctx.sessionTokenHash)
+        .run();
+
+      await writeAuditLog(env.DB, {
+        actor: ctx.user.id,
+        actorType: "customer",
+        action: "auth.reauth_verified",
+        resourceType: "session",
+        resourceId: ctx.sessionTokenHash.slice(0, 12),
+        ipAddress: ip,
+        detail: { validSeconds: Math.floor(REAUTH_WINDOW_MS / 1000) },
+      });
+
+      await dispatchSystemSecurityEmail(
+        env,
+        {
+          userId: ctx.user.id,
+          emailType: "security_reauth",
+          toAddress: ctx.user.email,
+          subject: "【Mono FIELD】本人確認（Google再認証）完了のお知らせ",
+          textBody: [
+            `${ctx.user.name} 様`,
+            "",
+            `個人情報・決済設定・セキュリティ操作のためのGoogle再認証が完了しました（有効期間：10分間）。`,
+            `・認証日時：${nowJst}`,
+            `・端末環境：${parseDeviceLabel(request.headers.get("User-Agent"))}`,
+            `・ネットワーク帯域：${maskIpPrefix(ip)}`,
+            "",
+            "お心当たりがない場合は直ちに全端末ログアウトおよびGoogleアカウントのパスワード保護を行ってください。",
+          ].join("\n"),
+        },
+        nowJst
+      );
+
+      return jsonResponse({
+        reauthenticated: true,
+        reauthVerifiedAt: nowJst,
+        reauthExpiresAt: getReauthExpiresAtIso(nowJst),
+        validSeconds: Math.floor(REAUTH_WINDOW_MS / 1000),
+      });
+    }
+
     if (method === "POST" && path === "/api/auth/logout") {
       const cookies = parseCookies(request);
       const rawToken = cookies[SESSION_COOKIE_NAME];
       if (rawToken) {
         const tokenHash = await sha256Hex(rawToken);
+        await env.DB.prepare("UPDATE sessions SET revoked_at = ? WHERE token_hash = ?")
+          .bind(getJstDateParts().isoTimestamp, tokenHash)
+          .run()
+          .catch(() => {});
         await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
       }
       return jsonResponse(
@@ -1374,45 +1848,474 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       );
     }
 
-    // Personal MCP Bearer Token Management (for authenticated Google users)
+    if (method === "POST" && path === "/api/auth/logout-all") {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(ctx.user.id).run();
+      await writeAuditLog(env.DB, {
+        actor: ctx.user.id,
+        actorType: "customer",
+        action: "auth.logout_all_devices",
+        resourceType: "user",
+        resourceId: ctx.user.id,
+        ipAddress: ip,
+      });
+      return jsonResponse(
+        { loggedOutAll: true, message: "すべての端末のセッションを失効させました。" },
+        200,
+        {
+          "Set-Cookie": buildCookie(SESSION_COOKIE_NAME, "", url, 0),
+          "Clear-Site-Data": '"cookies"',
+        }
+      );
+    }
+
+    // Active Multi-Device Session Management
+    if (method === "GET" && path === "/api/account/sessions") {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const rows = await env.DB.prepare(`
+        SELECT token_hash, created_at, last_seen_at, expires_at, reauth_verified_at, device_label, ip_prefix
+        FROM sessions
+        WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+        ORDER BY COALESCE(last_seen_at, created_at) DESC
+      `)
+        .bind(ctx.user.id, Date.now())
+        .all<{
+          token_hash: string;
+          created_at: string;
+          last_seen_at: string | null;
+          expires_at: number;
+          reauth_verified_at: string | null;
+          device_label: string | null;
+          ip_prefix: string | null;
+        }>();
+
+      return jsonResponse({
+        sessions: (rows.results || []).map((s) => ({
+          id: s.token_hash.slice(0, 16),
+          deviceLabel: s.device_label || "ブラウザセッション",
+          ipPrefix: s.ip_prefix || "masked",
+          createdAt: s.created_at,
+          lastSeenAt: s.last_seen_at || s.created_at,
+          expiresAt: s.expires_at,
+          isCurrent: Boolean(ctx.sessionTokenHash && s.token_hash === ctx.sessionTokenHash),
+          reauthVerified: Boolean(s.reauth_verified_at && Date.now() - Date.parse(s.reauth_verified_at) <= REAUTH_WINDOW_MS),
+        })),
+      });
+    }
+
+    if (method === "POST" && path === "/api/account/sessions/revoke-others") {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx || !ctx.sessionTokenHash) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const res = await env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
+        .bind(ctx.user.id, ctx.sessionTokenHash)
+        .run();
+      await writeAuditLog(env.DB, {
+        actor: ctx.user.id,
+        actorType: "customer",
+        action: "auth.revoke_other_sessions",
+        resourceType: "user",
+        resourceId: ctx.user.id,
+        ipAddress: ip,
+        detail: { revokedCount: Number(res.meta?.changes || 0) },
+      });
+      return jsonResponse({
+        ok: true,
+        revokedCount: Number(res.meta?.changes || 0),
+        message: "現在の端末を除くすべてのログインセッションを強制終了しました。",
+      });
+    }
+
+    const sessionDelMatch = path.match(/^\/api\/account\/sessions\/([a-f0-9]{16})$/i);
+    if (method === "DELETE" && sessionDelMatch) {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const prefix = sessionDelMatch[1].toLowerCase();
+      const res = await env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND SUBSTR(token_hash, 1, 16) = ?")
+        .bind(ctx.user.id, prefix)
+        .run();
+      await writeAuditLog(env.DB, {
+        actor: ctx.user.id,
+        actorType: "customer",
+        action: "auth.session_revoked",
+        resourceType: "session",
+        resourceId: prefix,
+        ipAddress: ip,
+      });
+      return jsonResponse({ revoked: Number(res.meta?.changes || 0) > 0, id: prefix });
+    }
+
+    // Payment Gateway Tokenization Endpoint (Never persists raw PAN or CVV/CVC)
+    if (method === "POST" && path === "/api/payments/tokenize") {
+      const rl = await checkRateLimit(env.DB, `tokenize:${ip}`, 30, 60);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "決済トークン発行の試行回数が上限に達しました。1分ほど時間をおいてお試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        cardNumber?: string;
+        cardName?: string;
+        cardExp?: string;
+        cardCsc?: string;
+        vault?: boolean;
+      };
+
+      const ctx = await getSessionContext(request, env);
+      if (body.vault === true) {
+        if (!ctx) return jsonResponse({ error: "カードのトークン登録にはGoogleログインが必要です。" }, 401);
+        if (!isReauthFresh(ctx)) return reauthRequiredResponse();
+      }
+
+      const tok = await tokenizeCardInMemory(env, {
+        cardNumber: String(body.cardNumber || ""),
+        cardName: String(body.cardName || ""),
+        cardExp: String(body.cardExp || ""),
+        cardCsc: String(body.cardCsc || ""),
+        vault: body.vault === true,
+        userId: ctx?.user.id || null,
+      });
+      if (!tok.ok) {
+        return jsonResponse({ error: tok.error, field: tok.field }, 400);
+      }
+
+      await writeAuditLog(env.DB, {
+        actor: ctx?.user.id || ip,
+        actorType: ctx ? "customer" : "system",
+        action: tok.tokenType === "vault" ? "payment.token_vaulted" : "payment.tokenized",
+        resourceType: "payment_token",
+        resourceId: `${tok.token.slice(0, 10)}***`,
+        ipAddress: ip,
+        detail: { brand: tok.brand, last4: tok.last4, tokenType: tok.tokenType },
+      });
+
+      return jsonResponse(
+        {
+          paymentToken: tok.token,
+          tokenType: tok.tokenType,
+          brand: tok.brand,
+          last4: tok.last4,
+          maskedNumber: tok.maskedNumber,
+          expiry: tok.expiry,
+          holderName: tok.holderName,
+          expiresAt: tok.expiresAt,
+        },
+        201
+      );
+    }
+
+    // Personal MCP Bearer Token Management (Explicit read vs read+write scope separation)
+    if (method === "GET" && path === "/api/account/mcp-tokens") {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const rows = await env.DB.prepare(`
+        SELECT token_id, token_prefix, label, scopes, created_at, last_used_at, expires_at
+        FROM mcp_api_tokens
+        WHERE user_id = ? AND revoked_at IS NULL
+        ORDER BY created_at DESC
+      `)
+        .bind(ctx.user.id)
+        .all<{
+          token_id: string;
+          token_prefix: string;
+          label: string;
+          scopes: string;
+          created_at: string;
+          last_used_at: string | null;
+          expires_at: string | null;
+        }>();
+      return jsonResponse({
+        tokens: (rows.results || []).map((t) => ({
+          id: t.token_id || t.token_prefix,
+          prefix: t.token_prefix || "mf_tok_****",
+          label: t.label,
+          scopes: (t.scopes || "read").split(",").map((s) => s.trim()).filter(Boolean),
+          createdAt: t.created_at,
+          lastUsedAt: t.last_used_at,
+          expiresAt: t.expires_at,
+        })),
+      });
+    }
+
     if (method === "POST" && path === "/api/account/mcp-token") {
-      const user = await getSessionUser(request, env);
-      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
-      const body = (await request.json().catch(() => ({}))) as { label?: string };
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const body = (await request.json().catch(() => ({}))) as { label?: string; scopes?: string[] | string };
       const label = (body.label || "Personal MCP Client").trim().slice(0, 60);
+
+      const rawScopes = Array.isArray(body.scopes)
+        ? body.scopes
+        : typeof body.scopes === "string"
+          ? body.scopes.split(",")
+          : ["read"];
+      const normalizedScopes = Array.from(
+        new Set(rawScopes.map((s) => String(s).trim().toLowerCase()).filter((s) => s === "read" || s === "write"))
+      );
+      if (normalizedScopes.length === 0) normalizedScopes.push("read");
+      const hasWriteScope = normalizedScopes.includes("write");
+      if (hasWriteScope && !normalizedScopes.includes("read")) normalizedScopes.unshift("read");
+
+      // Issuing a write-capable MCP token requires fresh step-up re-authentication!
+      if (hasWriteScope && !isReauthFresh(ctx)) {
+        return reauthRequiredResponse();
+      }
+
+      const tokenId = `mcpt_${randomBase64Url(8)}`;
       const rawToken = `mf_tok_${randomBase64Url(24)}`;
+      const tokenPrefix = `${rawToken.slice(0, 14)}…`;
       const tokenHash = await sha256Hex(rawToken);
       const nowJst = getJstDateParts().isoTimestamp;
+      const ttlDays = hasWriteScope ? 30 : 90;
+      const expiresAtIso = getJstDateParts(ttlDays).isoTimestamp;
+      const scopesCsv = normalizedScopes.join(",");
+
       await env.DB.prepare(
-        "INSERT INTO mcp_api_tokens (token_hash, user_id, label, created_at) VALUES (?, ?, ?, ?)"
+        `INSERT INTO mcp_api_tokens (token_hash, user_id, label, created_at, token_id, token_prefix, scopes, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
       )
-        .bind(tokenHash, user.id, label, nowJst)
+        .bind(tokenHash, ctx.user.id, label, nowJst, tokenId, tokenPrefix, scopesCsv, expiresAtIso)
         .run();
-      return jsonResponse({ token: rawToken, label, createdAt: nowJst }, 201);
+
+      await writeAuditLog(env.DB, {
+        actor: ctx.user.id,
+        actorType: "customer",
+        action: "mcp_token.issued",
+        resourceType: "mcp_token",
+        resourceId: tokenId,
+        ipAddress: ip,
+        detail: { label, scopes: normalizedScopes, expiresAt: expiresAtIso },
+      });
+
+      await dispatchSystemSecurityEmail(
+        env,
+        {
+          userId: ctx.user.id,
+          emailType: "security_mcp_token_issued",
+          toAddress: ctx.user.email,
+          subject: "【Mono FIELD】個人用MCPアクセストークン発行のお知らせ",
+          textBody: [
+            `${ctx.user.name} 様`,
+            "",
+            "マイページより個人用MCPアクセストークンが新規発行されました。",
+            `・トークン名：${label}`,
+            `・付与権限（スコープ）：${scopesCsv}（${hasWriteScope ? "読み取り＋書き込み" : "読み取り専用"}）`,
+            `・有効期限：${expiresAtIso}`,
+            `・発行日時：${nowJst}`,
+            "",
+            "お心当たりがない場合は、直ちにマイページの「MCP接続トークン」から該当トークンを失効してください。",
+          ].join("\n"),
+        },
+        nowJst
+      );
+
+      return jsonResponse(
+        { id: tokenId, token: rawToken, prefix: tokenPrefix, label, scopes: normalizedScopes, createdAt: nowJst, expiresAt: expiresAtIso },
+        201
+      );
+    }
+
+    const mcpTokenSingleDel = path.match(/^\/api\/account\/mcp-token\/([a-zA-Z0-9_-]+)$/);
+    if (method === "DELETE" && mcpTokenSingleDel) {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const tid = mcpTokenSingleDel[1];
+      const res = await env.DB.prepare("DELETE FROM mcp_api_tokens WHERE user_id = ? AND token_id = ?")
+        .bind(ctx.user.id, tid)
+        .run();
+      await writeAuditLog(env.DB, {
+        actor: ctx.user.id,
+        actorType: "customer",
+        action: "mcp_token.revoked",
+        resourceType: "mcp_token",
+        resourceId: tid,
+        ipAddress: ip,
+      });
+      return jsonResponse({ revoked: Number(res.meta?.changes || 0) > 0, id: tid });
     }
 
     if (method === "DELETE" && path === "/api/account/mcp-token") {
-      const user = await getSessionUser(request, env);
-      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
-      await env.DB.prepare("DELETE FROM mcp_api_tokens WHERE user_id = ?").bind(user.id).run();
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      await env.DB.prepare("DELETE FROM mcp_api_tokens WHERE user_id = ?").bind(ctx.user.id).run();
+      await writeAuditLog(env.DB, {
+        actor: ctx.user.id,
+        actorType: "customer",
+        action: "mcp_token.revoked_all",
+        resourceType: "user",
+        resourceId: ctx.user.id,
+        ipAddress: ip,
+      });
       return jsonResponse({ revoked: true });
     }
 
+    // Online Privacy / APPI Data Subject Request Portal (Disclosure / Correction / Deletion / Suspension / Auth Help)
+    if (method === "POST" && path === "/api/privacy/requests") {
+      const rl = await checkRateLimit(env.DB, `privacy_dsr:${ip}`, 10, 600);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "個人情報請求の連続送信が制限されました。時間をおいてお試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
+      const ctx = await getSessionContext(request, env);
+      const b = (await request.json().catch(() => ({}))) as {
+        requestType?: string;
+        requesterName?: string;
+        requesterEmail?: string;
+        details?: string;
+      };
+      const validTypes: Record<string, string> = {
+        disclosure: "保有個人データの開示請求",
+        correction: "個人データの訂正・追加・削除請求",
+        deletion: "個人データの消去・アカウント完全削除請求",
+        suspension: "利用停止・第三者提供停止請求",
+        password_auth_help: "ログイン・パスワード・Google認証セキュリティ案内請求",
+      };
+      const reqType = (b.requestType || "").trim();
+      if (!validTypes[reqType]) {
+        return jsonResponse({ error: "請求種別を正しく選択してください。" }, 400);
+      }
+      const reqEmail = (b.requesterEmail || ctx?.user.email || "").trim().toLowerCase();
+      const reqName = (b.requesterName || ctx?.user.name || "").trim();
+      const details = (b.details || "").trim();
+      if (!reqEmail || !isValidEmail(reqEmail)) {
+        return jsonResponse({ error: "ご本人確認・回答送付用の有効なメールアドレスを入力してください。" }, 400);
+      }
+      if (!reqName || !isValidCustomerName(reqName)) {
+        return jsonResponse({ error: "ご請求者氏名を正しく入力してください。" }, 400);
+      }
+      if (details.length > 1500) {
+        return jsonResponse({ error: "請求内容の詳細は1,500文字以内でご入力ください。" }, 400);
+      }
+
+      const nowJst = getJstDateParts().isoTimestamp;
+      const requestNumber = generateHighEntropyCode("DSR");
+      await env.DB.prepare(`
+        INSERT INTO privacy_requests (request_number, user_id, request_type, requester_name, requester_email, details, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'received', ?, ?)
+      `)
+        .bind(requestNumber, ctx?.user.id || null, reqType, reqName.slice(0, 60), reqEmail, details, nowJst, nowJst)
+        .run();
+
+      await writeAuditLog(env.DB, {
+        actor: ctx?.user.id || ip,
+        actorType: "customer",
+        action: "privacy.dsr_submitted",
+        resourceType: "privacy_request",
+        resourceId: requestNumber,
+        ipAddress: ip,
+        detail: { requestType: reqType },
+      });
+
+      const isAuthHelp = reqType === "password_auth_help";
+      await dispatchSystemSecurityEmail(
+        env,
+        {
+          userId: ctx?.user.id || null,
+          emailType: isAuthHelp ? "security_password_auth_notice" : "security_privacy_dsr",
+          toAddress: reqEmail,
+          subject: isAuthHelp
+            ? `【Mono FIELD】アカウント認証・パスワード保護のご案内（受付番号：${requestNumber}）`
+            : `【Mono FIELD】個人情報${validTypes[reqType]} 受付完了のお知らせ（${requestNumber}）`,
+          textBody: isAuthHelp
+            ? [
+                `${reqName} 様`,
+                "",
+                `Mono FIELDではパスワードを自社サーバーに保存せず、GoogleアカウントのOAuth/OIDC認証（2段階認証・パスキー対応）を採用しております。`,
+                `・パスワード変更・再設定・2段階認証設定：https://myaccount.google.com/security`,
+                `・Mono FIELDの全端末ログアウト・連携解除：https://mono-field.pages.dev/account?tab=privacy`,
+                `・受付番号：${requestNumber} ／ 受付日時：${nowJst}`,
+                "",
+                "不正アクセスの疑いがある場合は security@monofield.jp または 03-6412-8840（平日10:00〜18:00）へご連絡ください。",
+              ].join("\n")
+            : [
+                `${reqName} 様`,
+                "",
+                `個人情報保護法に基づく「${validTypes[reqType]}」を受け付けました。`,
+                `・受付番号：${requestNumber}`,
+                `・請求区分：${validTypes[reqType]}`,
+                `・受付日時：${nowJst}`,
+                `・対応目安：ご本人確認完了後、原則10営業日以内に回答書面（PDF/JSON）または完了通知をご送付いたします。`,
+                `・法定保存データ：商法・電子帳簿保存法に基づく注文会計・領収書記録（7年間保存）を除き、削除・利用停止の対象となります。`,
+                "",
+                "個人情報保護管理者（取締役COO 佐伯 健一）／ privacy@monofield.jp",
+              ].join("\n"),
+        },
+        nowJst
+      );
+
+      return jsonResponse(
+        {
+          ok: true,
+          requestNumber,
+          requestType: reqType,
+          requestTypeLabel: validTypes[reqType],
+          status: "received",
+          createdAt: nowJst,
+          message: `${validTypes[reqType]}（受付番号：${requestNumber}）を受理し、受付確認メールを送信しました。原則10営業日以内に個人情報保護管理窓口よりご回答いたします。`,
+        },
+        201
+      );
+    }
+
+    if (method === "GET" && path === "/api/privacy/requests") {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const rows = await env.DB.prepare(
+        "SELECT request_number, request_type, status, created_at, updated_at FROM privacy_requests WHERE user_id = ? OR LOWER(requester_email) = ? ORDER BY created_at DESC LIMIT 20"
+      )
+        .bind(ctx.user.id, ctx.user.email.toLowerCase())
+        .all();
+      return jsonResponse({ requests: rows.results || [] });
+    }
+
+    if (method === "GET" && path === "/api/account/security-emails") {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const rows = await env.DB.prepare(
+        `SELECT id, email_type, to_address, subject, text_body, delivery_status, delivery_provider, created_at
+         FROM system_emails
+         WHERE user_id = ? OR LOWER(to_address) = ?
+         ORDER BY id DESC LIMIT 20`
+      )
+        .bind(ctx.user.id, ctx.user.email.toLowerCase())
+        .all();
+      return jsonResponse({ emails: rows.results || [] });
+    }
+
     // =========================================================================
-    // 1. ACCOUNT OVERVIEW, SAVED CHECKOUT INFO, WISHLIST, HISTORY & POINTS
+    // 1. ACCOUNT OVERVIEW, SAVED CHECKOUT INFO (STEP-UP GATED), WISHLIST, HISTORY & POINTS
     // =========================================================================
     if (method === "GET" && path === "/api/account/saved-checkout") {
-      const user = await getSessionUser(request, env);
-      if (!user) return jsonResponse({ savedCheckout: null }, 200);
-      const savedCheckout = await getSavedCheckoutForUser(env, user.id);
-      return jsonResponse({ savedCheckout });
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ savedCheckout: null }, 200);
+      const wantReveal = url.searchParams.get("reveal") === "1";
+      if (wantReveal && !isReauthFresh(ctx)) {
+        return reauthRequiredResponse();
+      }
+      const savedCheckout = await getSavedCheckoutForUser(env, ctx.user.id, { reveal: wantReveal });
+      return jsonResponse({
+        savedCheckout,
+        reauthVerified: isReauthFresh(ctx),
+        reauthExpiresAt: getReauthExpiresAtIso(ctx.reauthVerifiedAt),
+      });
     }
 
     if (method === "PUT" && path === "/api/account/saved-checkout") {
-      const user = await getSessionUser(request, env);
-      if (!user) {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) {
         return jsonResponse({ error: "保存設定を更新するにはGoogleアカウントでログインしてください。" }, 401);
       }
+      // Step-up re-authentication REQUIRED to modify saved personal / payment profile!
+      if (!isReauthFresh(ctx)) {
+        return reauthRequiredResponse();
+      }
+      const user = ctx.user;
       const b = (await request.json()) as Partial<{
         customerName: string;
         customerKana: string;
@@ -1424,6 +2327,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         addressLine2: string;
         deliveryTime: string;
         paymentMethod: string;
+        paymentToken: string;
         cardNumber: string;
         cardName: string;
         cardExp: string;
@@ -1437,21 +2341,64 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .bind(user.id)
         .first<SavedCheckoutRow>();
 
-      const cleanCardDigits =
-        b.cardNumber !== undefined
-          ? (b.cardNumber || "").replace(/\D/g, "").slice(0, 16)
-          : prev?.card_number || "";
-      // CVV/CVC is NEVER persisted to server storage
-      const cleanCsc = "";
+      let nextPaymentToken = prev?.payment_token || "";
+      let nextCardBrand = prev?.card_brand || "";
+      let nextCardLast4 = prev?.card_last4 || "";
+      let nextCardName = b.cardName !== undefined ? b.cardName.trim().slice(0, 80) : prev?.card_name || "";
+      let nextCardExp = b.cardExp !== undefined ? b.cardExp.trim().slice(0, 10) : prev?.card_exp || "";
+
+      // Resolve vault paymentToken (NEVER store raw PAN or CVV in user_saved_checkout!)
+      if (b.paymentToken !== undefined) {
+        const cleanTok = b.paymentToken.trim();
+        if (!cleanTok) {
+          nextPaymentToken = "";
+          nextCardBrand = "";
+          nextCardLast4 = "";
+          nextCardName = "";
+          nextCardExp = "";
+        } else {
+          const tokRow = await env.DB.prepare(
+            "SELECT token, user_id, brand, last4, exp_month, exp_year, holder_name, expires_at FROM payment_tokens WHERE token = ?"
+          )
+            .bind(cleanTok)
+            .first<{
+              token: string;
+              user_id: string | null;
+              brand: string;
+              last4: string;
+              exp_month: number;
+              exp_year: number;
+              holder_name: string;
+              expires_at: number;
+            }>();
+          if (!tokRow || tokRow.expires_at <= Date.now() || (tokRow.user_id && tokRow.user_id !== user.id)) {
+            return jsonResponse({ error: "指定された決済トークンは無効または期限切れです。カード情報を再入力してください。" }, 400);
+          }
+          nextPaymentToken = tokRow.token;
+          nextCardBrand = tokRow.brand;
+          nextCardLast4 = tokRow.last4;
+          nextCardName = tokRow.holder_name || nextCardName;
+          nextCardExp = `${String(tokRow.exp_month).padStart(2, "0")}/${String(tokRow.exp_year).slice(-2)}`;
+        }
+      } else if (b.cardNumber && b.cardNumber.replace(/\D/g, "").length >= 14) {
+        return jsonResponse(
+          {
+            error: "カード番号は直接保存できません。先に /api/payments/tokenize で決済トークンを発行してから登録してください。",
+            code: "TOKENIZATION_REQUIRED",
+          },
+          400
+        );
+      }
+
       const nowJst = getJstDateParts().isoTimestamp;
 
       await env.DB.prepare(`
         INSERT INTO user_saved_checkout (
           user_id, customer_name, customer_kana, customer_email, customer_phone,
           postal_code, prefecture, address_line1, address_line2, delivery_time,
-          payment_method, card_number, card_name, card_exp, card_csc, card_installments,
+          payment_method, payment_token, card_brand, card_last4, card_number, card_name, card_exp, card_csc, card_installments,
           paypay_phone, konbini_store, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', ?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
           customer_name = excluded.customer_name,
           customer_kana = excluded.customer_kana,
@@ -1463,10 +2410,13 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           address_line2 = excluded.address_line2,
           delivery_time = excluded.delivery_time,
           payment_method = excluded.payment_method,
-          card_number = excluded.card_number,
+          payment_token = excluded.payment_token,
+          card_brand = excluded.card_brand,
+          card_last4 = excluded.card_last4,
+          card_number = '',
           card_name = excluded.card_name,
           card_exp = excluded.card_exp,
-          card_csc = excluded.card_csc,
+          card_csc = '',
           card_installments = excluded.card_installments,
           paypay_phone = excluded.paypay_phone,
           konbini_store = excluded.konbini_store,
@@ -1491,10 +2441,11 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           (b.paymentMethod !== undefined ? b.paymentMethod : prev?.payment_method || "credit_card")
             .trim()
             .slice(0, 30),
-          cleanCardDigits,
-          (b.cardName !== undefined ? b.cardName : prev?.card_name || "").trim().slice(0, 80),
-          (b.cardExp !== undefined ? b.cardExp : prev?.card_exp || "").trim().slice(0, 10),
-          cleanCsc,
+          nextPaymentToken,
+          nextCardBrand,
+          nextCardLast4,
+          nextCardName,
+          nextCardExp,
           (b.cardInstallments !== undefined ? b.cardInstallments : prev?.card_installments || "一括払い")
             .trim()
             .slice(0, 30),
@@ -1506,24 +2457,37 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         )
         .run();
 
-      const savedCheckout = await getSavedCheckoutForUser(env, user.id);
-      return jsonResponse({ savedCheckout, message: "お届け先・お支払い情報をサーバーへ保存しました。" });
+      await writeAuditLog(env.DB, {
+        actor: user.id,
+        actorType: "customer",
+        action: "account.saved_checkout_updated",
+        resourceType: "user_saved_checkout",
+        resourceId: user.id,
+        ipAddress: ip,
+        detail: { hasPaymentToken: Boolean(nextPaymentToken), cardBrand: nextCardBrand, cardLast4: nextCardLast4 },
+      });
+
+      const savedCheckout = await getSavedCheckoutForUser(env, user.id, { reveal: true });
+      return jsonResponse({ savedCheckout, message: "お届け先・トークン化決済情報を安全に保存しました。" });
     }
 
     if (method === "DELETE" && path === "/api/account/saved-checkout") {
-      const user = await getSessionUser(request, env);
-      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      if (!isReauthFresh(ctx)) return reauthRequiredResponse();
+      const user = ctx.user;
       const scope = (url.searchParams.get("scope") || "all").toLowerCase();
       if (scope === "payment") {
+        await env.DB.prepare("DELETE FROM payment_tokens WHERE user_id = ? AND token_type = 'vault'").bind(user.id).run();
         await env.DB.prepare(
           `UPDATE user_saved_checkout
-           SET card_number = '', card_name = '', card_exp = '', card_csc = '', card_installments = '一括払い',
-               paypay_phone = '', konbini_store = '', updated_at = ?
+           SET payment_token = '', card_brand = '', card_last4 = '', card_number = '', card_name = '', card_exp = '', card_csc = '',
+               card_installments = '一括払い', paypay_phone = '', konbini_store = '', updated_at = ?
            WHERE user_id = ?`
         )
           .bind(getJstDateParts().isoTimestamp, user.id)
           .run();
-        const savedCheckout = await getSavedCheckoutForUser(env, user.id);
+        const savedCheckout = await getSavedCheckoutForUser(env, user.id, { reveal: true });
         return jsonResponse({ deleted: true, scope: "payment", savedCheckout });
       }
       if (scope === "address") {
@@ -1535,24 +2499,26 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         )
           .bind(getJstDateParts().isoTimestamp, user.id)
           .run();
-        const savedCheckout = await getSavedCheckoutForUser(env, user.id);
+        const savedCheckout = await getSavedCheckoutForUser(env, user.id, { reveal: true });
         return jsonResponse({ deleted: true, scope: "address", savedCheckout });
       }
+      await env.DB.prepare("DELETE FROM payment_tokens WHERE user_id = ? AND token_type = 'vault'").bind(user.id).run();
       await env.DB.prepare("DELETE FROM user_saved_checkout WHERE user_id = ?").bind(user.id).run();
       return jsonResponse({ deleted: true, scope: "all", savedCheckout: null });
     }
 
     if (method === "GET" && path === "/api/account/overview") {
-      const user = await getSessionUser(request, env);
-      if (!user) {
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) {
         return jsonResponse({ error: "Googleアカウントでのログインが必要です。" }, 401);
       }
-
+      const user = ctx.user;
+      const reauthVerified = isReauthFresh(ctx);
       const syncedPoints = await reconcileUserPoints(env, user);
 
       const [ordersRes, wishlistRes, historyRes, pointTxRes, savedCheckout, subRow, prefRow, addrRes] = await Promise.all([
         env.DB.prepare(
-          "SELECT * FROM orders WHERE user_id = ? OR LOWER(customer_email) = ? ORDER BY created_at DESC LIMIT 50"
+          "SELECT * FROM orders WHERE COALESCE(is_test, 0) = 0 AND (user_id = ? OR LOWER(customer_email) = ?) ORDER BY created_at DESC LIMIT 50"
         )
           .bind(user.id, user.email.toLowerCase())
           .all<OrderRow>(),
@@ -1560,7 +2526,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           SELECT p.*, COUNT(r.id) AS review_count, COALESCE(AVG(r.rating), 0) AS avg_rating, w.created_at AS wishlisted_at
           FROM wishlist w
           INNER JOIN products p ON p.id = w.product_id
-          LEFT JOIN reviews r ON r.product_id = p.id
+          LEFT JOIN reviews r ON r.product_id = p.id AND COALESCE(r.is_test, 0) = 0
           WHERE w.user_id = ?
           GROUP BY p.id
           ORDER BY w.created_at DESC
@@ -1571,7 +2537,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           SELECT p.*, COUNT(r.id) AS review_count, COALESCE(AVG(r.rating), 0) AS avg_rating, h.viewed_at
           FROM browsing_history h
           INNER JOIN products p ON p.id = h.product_id
-          LEFT JOIN reviews r ON r.product_id = p.id
+          LEFT JOIN reviews r ON r.product_id = p.id AND COALESCE(r.is_test, 0) = 0
           WHERE h.user_id = ?
           GROUP BY p.id
           ORDER BY h.viewed_at DESC
@@ -1584,7 +2550,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         )
           .bind(user.id)
           .all<{ id: number; order_number: string | null; points_delta: number; reason: string; created_at: string }>(),
-        getSavedCheckoutForUser(env, user.id),
+        getSavedCheckoutForUser(env, user.id, { reveal: reauthVerified }),
         env.DB.prepare("SELECT 1 AS ok FROM newsletter_subscribers WHERE LOWER(email) = ?")
           .bind(user.email.toLowerCase())
           .first<{ ok: number }>(),
@@ -1629,6 +2595,11 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
             browsingHistoryEnabled: (prefRow?.browsing_history_enabled ?? 1) === 1,
           },
         },
+        session: {
+          expiresAt: ctx.sessionExpiresAt,
+          reauthVerified,
+          reauthExpiresAt: getReauthExpiresAtIso(ctx.reauthVerifiedAt),
+        },
         orders: enrichedOrders,
         wishlist: (wishlistRes.results || []).map((row) => ({
           ...formatProduct(row),
@@ -1649,15 +2620,16 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         addresses: (addrRes.results || []).map((a) => ({
           id: a.id,
           label: a.label,
-          customerName: a.customer_name,
-          customerKana: a.customer_kana,
-          customerPhone: a.customer_phone,
-          postalCode: a.postal_code,
+          customerName: reauthVerified ? a.customer_name : maskPiiName(a.customer_name),
+          customerKana: reauthVerified ? a.customer_kana : a.customer_kana ? "***" : "",
+          customerPhone: reauthVerified ? a.customer_phone : maskPiiPhone(a.customer_phone),
+          postalCode: reauthVerified ? a.postal_code : maskPiiPostal(a.postal_code),
           prefecture: a.prefecture,
-          addressLine1: a.address_line1,
-          addressLine2: a.address_line2,
+          addressLine1: reauthVerified ? a.address_line1 : `${a.address_line1.slice(0, 3)}***`,
+          addressLine2: reauthVerified ? a.address_line2 : a.address_line2 ? "***" : "",
           isDefault: a.is_default === 1,
           updatedAt: a.updated_at,
+          locked: !reauthVerified,
         })),
       });
     }
@@ -1683,8 +2655,10 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     }
 
     if (method === "POST" && path === "/api/account/addresses") {
-      const user = await getSessionUser(request, env);
-      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      if (!isReauthFresh(ctx)) return reauthRequiredResponse();
+      const user = ctx.user;
       const b = (await request.json()) as {
         label?: string;
         customerName?: string;
@@ -1738,30 +2712,44 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
 
     const addrDelMatch = path.match(/^\/api\/account\/addresses\/([a-zA-Z0-9_-]+)$/);
     if (method === "DELETE" && addrDelMatch) {
-      const user = await getSessionUser(request, env);
-      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      if (!isReauthFresh(ctx)) return reauthRequiredResponse();
       await env.DB.prepare("DELETE FROM user_addresses WHERE id = ? AND user_id = ?")
-        .bind(addrDelMatch[1], user.id)
+        .bind(addrDelMatch[1], ctx.user.id)
         .run();
       return jsonResponse({ deleted: true });
     }
 
     if (method === "GET" && path === "/api/account/export") {
-      const user = await getSessionUser(request, env);
-      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
-      const [ordersRes, wlRes, histRes, ptRes, savedCheckout] = await Promise.all([
-        env.DB.prepare("SELECT * FROM orders WHERE user_id = ? OR LOWER(customer_email) = ? ORDER BY created_at DESC")
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      if (!isReauthFresh(ctx)) return reauthRequiredResponse();
+      const user = ctx.user;
+      const [ordersRes, wlRes, histRes, ptRes, savedCheckout, addrRes] = await Promise.all([
+        env.DB.prepare("SELECT * FROM orders WHERE COALESCE(is_test, 0) = 0 AND (user_id = ? OR LOWER(customer_email) = ?) ORDER BY created_at DESC")
           .bind(user.id, user.email.toLowerCase())
           .all<OrderRow>(),
         env.DB.prepare("SELECT product_id, created_at FROM wishlist WHERE user_id = ?").bind(user.id).all(),
         env.DB.prepare("SELECT product_id, viewed_at FROM browsing_history WHERE user_id = ?").bind(user.id).all(),
         env.DB.prepare("SELECT order_number, points_delta, reason, created_at FROM point_transactions WHERE user_id = ?").bind(user.id).all(),
-        getSavedCheckoutForUser(env, user.id),
+        getSavedCheckoutForUser(env, user.id, { reveal: true }),
+        env.DB.prepare("SELECT id, label, customer_name, postal_code, prefecture, address_line1, address_line2, updated_at FROM user_addresses WHERE user_id = ?").bind(user.id).all(),
       ]);
+      await writeAuditLog(env.DB, {
+        actor: user.id,
+        actorType: "customer",
+        action: "account.data_exported",
+        resourceType: "user",
+        resourceId: user.id,
+        ipAddress: ip,
+      });
       return jsonResponse({
         exportedAt: getJstDateParts().isoTimestamp,
+        retentionNotice: "商法・電子帳簿保存法に基づき注文会計記録は7年間保存されます。決済カード番号・CVVは当社サーバーに一切保存しておりません。",
         account: { id: user.id, email: user.email, name: user.name, points: user.points, createdAt: user.created_at },
         savedCheckout,
+        addresses: addrRes.results || [],
         wishlist: wlRes.results || [],
         browsingHistory: histRes.results || [],
         pointTransactions: ptRes.results || [],
@@ -1770,37 +2758,59 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     }
 
     if (method === "DELETE" && path === "/api/account") {
-      const user = await getSessionUser(request, env);
-      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const ctx = await getSessionContext(request, env);
+      if (!ctx) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      if (!isReauthFresh(ctx)) return reauthRequiredResponse();
+      const user = ctx.user;
       const body = (await request.json().catch(() => ({}))) as { confirm?: boolean };
       if (body.confirm !== true) {
         return jsonResponse({ error: "退会・Google連携解除の実行には確認フラグ（confirm: true）が必要です。" }, 400);
       }
+      const nowJst = getJstDateParts().isoTimestamp;
       await Promise.all([
         env.DB.prepare("DELETE FROM user_saved_checkout WHERE user_id = ?").bind(user.id).run(),
+        env.DB.prepare("DELETE FROM payment_tokens WHERE user_id = ?").bind(user.id).run().catch(() => {}),
         env.DB.prepare("DELETE FROM user_addresses WHERE user_id = ?").bind(user.id).run().catch(() => {}),
         env.DB.prepare("DELETE FROM wishlist WHERE user_id = ?").bind(user.id).run(),
         env.DB.prepare("DELETE FROM browsing_history WHERE user_id = ?").bind(user.id).run(),
         env.DB.prepare("DELETE FROM mcp_api_tokens WHERE user_id = ?").bind(user.id).run(),
         env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user.id).run(),
         env.DB.prepare("DELETE FROM newsletter_subscribers WHERE LOWER(email) = ?").bind(user.email.toLowerCase()).run(),
-        env.DB.prepare("UPDATE users SET deleted_at = ?, name = '退会済みユーザー', picture = NULL WHERE id = ?")
-          .bind(getJstDateParts().isoTimestamp, user.id)
+        env.DB.prepare("UPDATE users SET deleted_at = ?, name = '退会済みユーザー', picture = NULL, points = 0 WHERE id = ?")
+          .bind(nowJst, user.id)
           .run(),
       ]);
       await writeAuditLog(env.DB, {
-        actor: user.email,
+        actor: user.id,
         actorType: "customer",
         action: "account.deleted",
         resourceType: "user",
         resourceId: user.id,
         ipAddress: ip,
       });
+      await dispatchSystemSecurityEmail(
+        env,
+        {
+          userId: null,
+          emailType: "security_account_deleted",
+          toAddress: user.email,
+          subject: "【Mono FIELD】退会およびGoogleアカウント連携解除完了のお知らせ",
+          textBody: [
+            "Mono FIELDの会員退会およびGoogleアカウント連携解除手続きを完了いたしました。",
+            `・完了日時：${nowJst}`,
+            "・削除済みデータ：保存済み住所・決済トークン・欲しいものリスト・閲覧履歴・MCPトークン・全ログインセッション・メルマガ登録",
+            "・法定保存データ：商法・電子帳簿保存法に基づく過去の注文・領収書記録（7年間保存後自動削除）",
+            "",
+            "これまでMono FIELDをご利用いただき誠にありがとうございました。",
+          ].join("\n"),
+        },
+        nowJst
+      );
       return jsonResponse(
         { deleted: true, message: "退会およびGoogleアカウント連携の解除を完了しました（法令保存対象の注文会計記録を除く全データを削除済み）。" },
         200,
         {
-          "Set-Cookie": `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+          "Set-Cookie": buildCookie(SESSION_COOKIE_NAME, "", url, 0),
           "Clear-Site-Data": '"cookies"',
         }
       );
@@ -1906,7 +2916,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     // =========================================================================
     if (method === "GET" && path === "/api/health") {
       const row = await env.DB.prepare("SELECT COUNT(*) as productCount FROM products").first<{ productCount: number }>();
-      const rev = await env.DB.prepare("SELECT COUNT(*) as reviewCount FROM reviews").first<{ reviewCount: number }>();
+      const rev = await env.DB.prepare("SELECT COUNT(*) as reviewCount FROM reviews WHERE COALESCE(is_test, 0) = 0").first<{ reviewCount: number }>();
       return jsonResponse({
         status: "ok",
         service: "mono-field",
@@ -1928,7 +2938,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           COUNT(r.id) AS review_count,
           COALESCE(AVG(r.rating), 0) AS avg_rating
         FROM products p
-        LEFT JOIN reviews r ON r.product_id = p.id
+        LEFT JOIN reviews r ON r.product_id = p.id AND COALESCE(r.is_test, 0) = 0
         GROUP BY p.id
         ORDER BY p.sort_order ASC
       `).all<ProductRow>();
@@ -1945,7 +2955,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           COUNT(r.id) AS review_count,
           COALESCE(AVG(r.rating), 0) AS avg_rating
         FROM products p
-        LEFT JOIN reviews r ON r.product_id = p.id
+        LEFT JOIN reviews r ON r.product_id = p.id AND COALESCE(r.is_test, 0) = 0
         GROUP BY p.id
         ORDER BY p.sales_count DESC, avg_rating DESC, p.sort_order ASC
       `).all<ProductRow>();
@@ -1973,7 +2983,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           COUNT(r.id) AS review_count,
           COALESCE(AVG(r.rating), 0) AS avg_rating
         FROM products p
-        LEFT JOIN reviews r ON r.product_id = p.id
+        LEFT JOIN reviews r ON r.product_id = p.id AND COALESCE(r.is_test, 0) = 0
         WHERE LOWER(p.id) = ? OR LOWER(p.slug) = ?
         GROUP BY p.id
       `)
@@ -1987,7 +2997,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const reviewsRes = await env.DB.prepare(`
         SELECT id, product_id, author_name, author_meta, variant_purchased, rating, title, body, verified_purchase, helpful_count, created_at
         FROM reviews
-        WHERE product_id = ?
+        WHERE product_id = ? AND COALESCE(is_test, 0) = 0
         ORDER BY created_at DESC, id DESC
       `)
         .bind(productRow.id)
@@ -2086,7 +3096,9 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         return jsonResponse({ error: dedup.reason || "重複または連続投稿が制限されました。" }, 429);
       }
 
-      // Check ACTUAL purchase history before marking verified_purchase = 1 (and do NOT auto-assign a variant when unprovided!)
+      const isTest = isAuthorizedTestRequest(request, env) ? 1 : 0;
+
+      // Check ACTUAL production purchase history before marking verified_purchase = 1
       let verifiedPurchase = 0;
       let matchedOrderVariant = "";
       const buyerEmail = (
@@ -2095,7 +3107,9 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (user || (buyerEmail && isValidEmail(buyerEmail))) {
         const bought = await env.DB.prepare(
           `SELECT items_json FROM orders
-           WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) = ?)
+           WHERE COALESCE(is_test, 0) = 0
+             AND status IN ('paid', 'preparing', 'shipped', 'delivered')
+             AND (user_id = ? OR LOWER(customer_email) = ?)
            ORDER BY created_at DESC LIMIT 30`
         )
           .bind(user?.id || "__none__", buyerEmail || "__none__")
@@ -2129,8 +3143,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
 
       const nowJst = getJstDateParts().isoTimestamp;
       const insertRes = await env.DB.prepare(`
-        INSERT INTO reviews (product_id, author_name, author_meta, variant_purchased, rating, title, body, verified_purchase, helpful_count, created_at, user_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        INSERT INTO reviews (product_id, author_name, author_meta, variant_purchased, rating, title, body, verified_purchase, helpful_count, created_at, user_id, is_test)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
       `)
         .bind(
           exists.id,
@@ -2142,7 +3156,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           reviewBody,
           verifiedPurchase,
           nowJst,
-          user?.id || null
+          user?.id || null,
+          isTest
         )
         .run();
 
@@ -2298,10 +3313,12 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     // 4. COMMERCIAL ORDERS: IDEMPOTENCY, ATOMIC WMS STOCK, PAYMENT LEDGER & EMAILS
     // =========================================================================
     if (method === "POST" && path === "/api/orders") {
-      const user = await getSessionUser(request, env);
+      const ctx = await getSessionContext(request, env);
+      const user = ctx?.user || null;
+      const isTest = isAuthorizedTestRequest(request, env) ? 1 : 0;
       const payload = (await request.json()) as CreateOrderInput;
 
-      // Idempotency protection against duplicate submit / network retries
+      // Deterministic payload hash for strict Idempotency-Key replay vs mismatch (409 Conflict)
       const idempotencyKey = (
         payload.idempotencyKey ||
         request.headers.get("Idempotency-Key") ||
@@ -2309,11 +3326,38 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       )
         .trim()
         .slice(0, 120);
+      const idempotencyHash = idempotencyKey
+        ? await sha256Hex(
+            JSON.stringify({
+              items: Array.isArray(payload.items)
+                ? payload.items.map((i) => ({
+                    productId: String(i?.productId || "").toLowerCase(),
+                    variantCode: String(i?.variantCode || "").toLowerCase(),
+                    quantity: Number(i?.quantity || 0),
+                  }))
+                : [],
+              email: String(payload.customer?.email || "").trim().toLowerCase(),
+              method: String(payload.payment?.method || ""),
+              couponCode: String(payload.couponCode || "").trim().toUpperCase(),
+              pointsToUse: Number(payload.pointsToUse || 0),
+              giftWrapping: Boolean(payload.delivery?.giftWrapping),
+            })
+          )
+        : "";
       if (idempotencyKey) {
         const existingOrder = await env.DB.prepare("SELECT * FROM orders WHERE idempotency_key = ?")
           .bind(idempotencyKey)
           .first<OrderRow>();
         if (existingOrder) {
+          if (existingOrder.idempotency_hash && existingOrder.idempotency_hash !== idempotencyHash) {
+            return jsonResponse(
+              {
+                error: "同一の冪等キー（Idempotency-Key）に対して異なる注文内容が送信されました。新しい注文として再度手続きを行ってください。",
+                code: "IDEMPOTENCY_CONFLICT",
+              },
+              409
+            );
+          }
           const [enriched] = await enrichOrders(env.DB, [existingOrder]);
           return jsonResponse({ order: enriched, idempotentReplay: true }, 200);
         }
@@ -2541,7 +3585,13 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       let txnMaskedAccount = "";
       let txnAuthCode: string | null = null;
 
-      let normalizedCardDigits = "";
+      let resolvedPaymentToken = "";
+      let resolvedCardBrand = "";
+      let resolvedCardLast4 = "";
+      let resolvedTokenType: "single_use" | "vault" | "" = "";
+      let resolvedExpMonth = 0;
+      let resolvedExpYear = 0;
+      let resolvedFingerprint = "";
       let normalizedCardName = "";
       let normalizedCardExp = "";
       let normalizedCardInstallments = "";
@@ -2556,51 +3606,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const orderShortRef = orderNumber.slice(-6);
 
       if (methodType === "credit_card") {
-        const rawDigits = (payload.payment.cardNumber || "").replace(/[\s-]/g, "");
-        const rawExp = (payload.payment.cardExp || "").trim();
-        const rawCsc = (payload.payment.cardCsc || "").trim();
-        const cardName = (payload.payment.cardName || "").trim();
         const installments = (payload.payment.installments || "一括払い").trim();
-
-        const brandSpec = detectCardBrandSpec(rawDigits);
-        if (!/^\d{14,16}$/.test(rawDigits) || !brandSpec.expectedLengths.includes(rawDigits.length)) {
-          return jsonResponse(
-            {
-              error: `カード番号の桁数が正しくありません（VISA/Mastercard/JCBは16桁、AMEXは15桁、Diners Clubは14桁の半角数字）。`,
-              field: "payment.cardNumber",
-            },
-            400
-          );
-        }
-        if (!isValidLuhn(rawDigits)) {
-          return jsonResponse(
-            { error: "カード番号のチェックデジット（Luhn検証）に一致しません。入力番号をご確認ください。", field: "payment.cardNumber" },
-            400
-          );
-        }
-        const expCheck = validateCardExpiry(rawExp);
-        if (!expCheck.ok || !expCheck.normalized) {
-          return jsonResponse({ error: expCheck.reason || "有効期限が正しくありません。", field: "payment.cardExp" }, 400);
-        }
-        const cscRe = brandSpec.cscLength === 4 ? /^\d{4}$/ : /^\d{3}$/;
-        if (!cscRe.test(rawCsc)) {
-          return jsonResponse(
-            {
-              error:
-                brandSpec.cscLength === 4
-                  ? "American Expressのセキュリティコード（CID）は4桁の半角数字で入力してください。"
-                  : "セキュリティコード（CVV/CVC）は3桁の半角数字で入力してください。",
-              field: "payment.cardCsc",
-            },
-            400
-          );
-        }
-        if (!isValidCardholderName(cardName)) {
-          return jsonResponse(
-            { error: "カード名義人は半角英字（例：TARO YAMADA）またはカタカナで入力してください（ひらがな・絵文字不可）。", field: "payment.cardName" },
-            400
-          );
-        }
         if (!VALID_INSTALLMENTS.has(installments)) {
           return jsonResponse(
             { error: `お支払い回数が無効です（選択可能：${Array.from(VALID_INSTALLMENTS).join("・")}）。`, field: "payment.installments" },
@@ -2615,15 +3621,138 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           );
         }
 
-        normalizedCardDigits = rawDigits;
-        normalizedCardName = cardName;
-        normalizedCardExp = expCheck.normalized;
-        normalizedCardInstallments = installments;
+        const reqToken = (payload.payment.paymentToken || "").trim();
+        let brand = "";
+        let last4 = "";
 
-        const brand = brandSpec.brand;
-        const last4 = rawDigits.slice(-4);
+        if (reqToken) {
+          const tokRow = await env.DB.prepare(
+            `SELECT token, token_type, user_id, brand, last4, exp_month, exp_year, holder_name, fingerprint_hash, used_order_number, expires_at
+             FROM payment_tokens WHERE token = ?`
+          )
+            .bind(reqToken)
+            .first<{
+              token: string;
+              token_type: "single_use" | "vault";
+              user_id: string | null;
+              brand: string;
+              last4: string;
+              exp_month: number;
+              exp_year: number;
+              holder_name: string;
+              fingerprint_hash: string;
+              used_order_number: string | null;
+              expires_at: number;
+            }>();
+          if (!tokRow || tokRow.expires_at <= Date.now()) {
+            return jsonResponse(
+              { error: "決済トークンが無効または有効期限切れです。カード情報を再度ご入力ください。", field: "payment.paymentToken" },
+              400
+            );
+          }
+          if (tokRow.token_type === "single_use" && tokRow.used_order_number) {
+            return jsonResponse(
+              { error: "この決済トークンはすでに使用済みです。二重決済防止のため再度カード決済を実行してください。", field: "payment.paymentToken" },
+              409
+            );
+          }
+          if (tokRow.token_type === "vault") {
+            if (!user || tokRow.user_id !== user.id) {
+              return jsonResponse({ error: "登録済みカードトークンの認証に失敗しました。", field: "payment.paymentToken" }, 403);
+            }
+            // Vaulted cards ALWAYS require fresh CSC/CVV re-verification (never stored!)
+            const expectedCscLen = tokRow.brand === "American Express" ? 4 : 3;
+            const cscRe = expectedCscLen === 4 ? /^\d{4}$/ : /^\d{3}$/;
+            if (!cscRe.test((payload.payment.cardCsc || "").trim())) {
+              return jsonResponse(
+                {
+                  error:
+                    expectedCscLen === 4
+                      ? "登録済みAMEXカードのご利用には4桁のセキュリティコード（CID）の再入力が必要です。"
+                      : "登録済みカードのご利用には3桁のセキュリティコード（CVV/CVC）の再入力が必要です。",
+                  field: "payment.cardCsc",
+                },
+                400
+              );
+            }
+          }
+          // Check card expiry against current JST month
+          const nowParts = getJstDateParts(0);
+          const nowYear = Number(nowParts.isoDate.slice(0, 4));
+          const nowMonth = Number(nowParts.isoDate.slice(5, 7));
+          if (tokRow.exp_year < nowYear || (tokRow.exp_year === nowYear && tokRow.exp_month < nowMonth)) {
+            return jsonResponse({ error: "登録済みカードの有効期限が切れています。新しいカードをご利用ください。", field: "payment.cardExp" }, 400);
+          }
+
+          resolvedPaymentToken = tokRow.token;
+          resolvedTokenType = tokRow.token_type;
+          resolvedCardBrand = tokRow.brand;
+          resolvedCardLast4 = tokRow.last4;
+          resolvedExpMonth = tokRow.exp_month;
+          resolvedExpYear = tokRow.exp_year;
+          resolvedFingerprint = tokRow.fingerprint_hash;
+          normalizedCardName = tokRow.holder_name;
+          normalizedCardExp = `${String(tokRow.exp_month).padStart(2, "0")}/${String(tokRow.exp_year).slice(-2)}`;
+          brand = tokRow.brand;
+          last4 = tokRow.last4;
+        } else {
+          // Backwards-compatible fallback: tokenize raw card fields in-memory without ever persisting PAN or CVV
+          const tok = await tokenizeCardInMemory(env, {
+            cardNumber: String(payload.payment.cardNumber || ""),
+            cardName: String(payload.payment.cardName || ""),
+            cardExp: String(payload.payment.cardExp || ""),
+            cardCsc: String(payload.payment.cardCsc || ""),
+            vault: false,
+            userId: user?.id || null,
+          });
+          if (!tok.ok) {
+            return jsonResponse({ error: tok.error, field: tok.field }, 400);
+          }
+          resolvedPaymentToken = tok.token;
+          resolvedTokenType = "single_use";
+          resolvedCardBrand = tok.brand;
+          resolvedCardLast4 = tok.last4;
+          resolvedExpMonth = tok.expMonth;
+          resolvedExpYear = tok.expYear;
+          normalizedCardName = tok.holderName;
+          normalizedCardExp = tok.expiry;
+          brand = tok.brand;
+          last4 = tok.last4;
+        }
+
+        normalizedCardInstallments = installments;
         let authCode = `AUTH-${randomAlnum(6)}`;
-        let gatewayProvider = "monofield_card_gateway";
+        let gatewayProvider = "monofield_tokenized_gateway";
+
+        // Deterministic payment decline test hook (authorized test mode ONLY) or live Stripe rejection
+        const testDeclineRequested = isTest === 1 && (payload.payment.cardCsc || "").trim() === "000";
+        if (testDeclineRequested) {
+          const failTxnId = `TXN-FAIL-${todayJst.compact}-${randomDigits(6)}`;
+          await env.DB.prepare(`
+            INSERT INTO payment_transactions (transaction_id, order_number, txn_type, gateway, amount, currency, status, masked_account, auth_code, note, created_at, is_test)
+            VALUES (?, ?, 'authorize', ?, ?, 'JPY', 'failed', ?, NULL, ?, ?, ?)
+          `)
+            .bind(failTxnId, orderNumber, gatewayProvider, tentativeCardTotal, `${brand} •••• ${last4}`, "カード発行会社によるオーソリ拒否", todayJst.isoTimestamp, isTest)
+            .run();
+          await writeAuditLog(env.DB, {
+            actor: user?.id || ip,
+            actorType: "customer",
+            action: "payment.failed",
+            resourceType: "payment_transaction",
+            resourceId: failTxnId,
+            ipAddress: ip,
+            detail: { reason: "card_declined", isTest: true },
+          });
+          return jsonResponse(
+            {
+              error: "クレジットカードの承認が拒否されました。カード情報をご確認のうえ、別のカードまたはお支払い方法をお試しください（在庫・ポイント・クーポンは消費されていません）。",
+              code: "PAYMENT_DECLINED",
+              paymentStatus: "failed",
+              retryable: true,
+            },
+            402
+          );
+        }
 
         if (env.STRIPE_SECRET_KEY && payload.payment.stripePaymentMethodId) {
           const form = new URLSearchParams({
@@ -2650,8 +3779,20 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
             error?: { message?: string };
           };
           if (!stripeRes.ok || stripeData.status !== "succeeded") {
+            const failTxnId = `TXN-FAIL-${todayJst.compact}-${randomDigits(6)}`;
+            await env.DB.prepare(`
+              INSERT INTO payment_transactions (transaction_id, order_number, txn_type, gateway, amount, currency, status, masked_account, auth_code, note, created_at, is_test)
+              VALUES (?, ?, 'authorize', 'stripe_live', ?, 'JPY', 'failed', ?, NULL, ?, ?, ?)
+            `)
+              .bind(failTxnId, orderNumber, tentativeCardTotal, `${brand} •••• ${last4}`, stripeData.error?.message || "Stripeオーソリ拒否", todayJst.isoTimestamp, isTest)
+              .run();
             return jsonResponse(
-              { error: stripeData.error?.message || "クレジットカード決済の承認に失敗しました。" },
+              {
+                error: stripeData.error?.message || "クレジットカード決済の承認に失敗しました（在庫・ポイント・クーポンは消費されていません）。",
+                code: "PAYMENT_DECLINED",
+                paymentStatus: "failed",
+                retryable: true,
+              },
               402
             );
           }
@@ -2673,6 +3814,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           last4,
           expiry: normalizedCardExp,
           installments: normalizedCardInstallments,
+          paymentTokenPrefix: `${resolvedPaymentToken.slice(0, 10)}***`,
           authCode,
           gateway: gatewayProvider,
           paidAt: todayJst.isoTimestamp,
@@ -2767,23 +3909,82 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const taxIncluded = Math.floor((total * 10) / 110);
       const pointsEarned = calculatePoints(discountedProductSubtotal);
 
-      // ATOMIC CONDITIONAL STOCK DEDUCTION (deduct aggregated qty per product; rollback on stockout -> HTTP 409)
-      const deducted: Array<{ productId: string; sku: string; name: string; quantity: number; beforeStock: number }> = [];
-      for (const [prodId, totalQty] of aggregatedQtyByProduct.entries()) {
-        const sample = resolvedItems.find((r) => r.productId === prodId)!;
-        const upd = await env.DB.prepare(
-          "UPDATE products SET stock = stock - ?, sales_count = sales_count + ? WHERE id = ? AND stock >= ?"
-        )
-          .bind(totalQty, totalQty, prodId, totalQty)
-          .run();
-        if (!upd.meta || Number(upd.meta.changes || 0) === 0) {
-          for (const prevItem of deducted) {
+      // ATOMIC CONDITIONAL STOCK & VARIANT ALLOCATION (with full rollback helper)
+      const deducted: Array<{
+        productId: string;
+        sku: string;
+        name: string;
+        quantity: number;
+        beforeStock: number;
+        prevVariantsJson: string | null;
+      }> = [];
+
+      const rollbackInventory = async () => {
+        for (const prevItem of deducted) {
+          const salesDelta = isTest === 1 ? 0 : prevItem.quantity;
+          if (prevItem.prevVariantsJson !== null) {
+            await env.DB.prepare(
+              "UPDATE products SET stock = stock + ?, sales_count = MAX(0, sales_count - ?), variants_json = ? WHERE id = ?"
+            )
+              .bind(prevItem.quantity, salesDelta, prevItem.prevVariantsJson, prevItem.productId)
+              .run()
+              .catch(() => {});
+          } else {
             await env.DB.prepare(
               "UPDATE products SET stock = stock + ?, sales_count = MAX(0, sales_count - ?) WHERE id = ?"
             )
-              .bind(prevItem.quantity, prevItem.quantity, prevItem.productId)
-              .run();
+              .bind(prevItem.quantity, salesDelta, prevItem.productId)
+              .run()
+              .catch(() => {});
           }
+        }
+      };
+
+      for (const [prodId, totalQty] of aggregatedQtyByProduct.entries()) {
+        const sample = resolvedItems.find((r) => r.productId === prodId)!;
+        const prodCurrent = await env.DB.prepare("SELECT stock, variants_json FROM products WHERE id = ?")
+          .bind(prodId)
+          .first<{ stock: number; variants_json: string }>();
+        const prevVariantsJson = prodCurrent?.variants_json || "[]";
+        let nextVariantsJson = prevVariantsJson;
+        let variantStockInsufficient = false;
+
+        try {
+          const parsedVars = JSON.parse(prevVariantsJson) as Array<{ code: string; stock?: number; [k: string]: unknown }>;
+          const linesForProd = resolvedItems.filter((ri) => ri.productId === prodId);
+          for (const line of linesForProd) {
+            const vObj = parsedVars.find((v) => v.code.toLowerCase() === line.variantCode.toLowerCase());
+            if (vObj && typeof vObj.stock === "number") {
+              if (vObj.stock < line.quantity) {
+                variantStockInsufficient = true;
+                break;
+              }
+              vObj.stock -= line.quantity;
+            }
+          }
+          if (!variantStockInsufficient) {
+            nextVariantsJson = JSON.stringify(parsedVars);
+          }
+        } catch {
+          // keep original json
+        }
+
+        if (variantStockInsufficient) {
+          await rollbackInventory();
+          return jsonResponse(
+            { error: `「${sample.name}」の選択バリエーション在庫が不足しています。在庫数をご確認のうえ再度お試しください。` },
+            409
+          );
+        }
+
+        const salesInc = isTest === 1 ? 0 : totalQty;
+        const upd = await env.DB.prepare(
+          "UPDATE products SET stock = stock - ?, sales_count = sales_count + ?, variants_json = ? WHERE id = ? AND stock >= ?"
+        )
+          .bind(totalQty, salesInc, nextVariantsJson, prodId, totalQty)
+          .run();
+        if (!upd.meta || Number(upd.meta.changes || 0) === 0) {
+          await rollbackInventory();
           return jsonResponse(
             { error: `「${sample.name}」の在庫確保に失敗しました（他のお客様のご注文と重なった可能性があります）。在庫数をご確認のうえ再度お試しください。` },
             409
@@ -2794,8 +3995,125 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           sku: sample.sku,
           name: sample.name,
           quantity: totalQty,
-          beforeStock: sample.stockBefore,
+          beforeStock: prodCurrent?.stock ?? sample.stockBefore,
+          prevVariantsJson,
         });
+      }
+
+      // ATOMIC POINTS DEDUCTION BEFORE ORDER COMMIT (Prevents concurrent double-spend!)
+      let pointsDeducted = false;
+      if (user && pointsUsed > 0) {
+        const ptUpd = await env.DB.prepare("UPDATE users SET points = points - ? WHERE id = ? AND points >= ?")
+          .bind(pointsUsed, user.id, pointsUsed)
+          .run();
+        if (!ptUpd.meta || Number(ptUpd.meta.changes || 0) === 0) {
+          await rollbackInventory();
+          return jsonResponse(
+            { error: "保有ポイント残高が不足しています（別のご注文と同時に利用された可能性があります）。残高をご確認ください。", field: "pointsToUse" },
+            409
+          );
+        }
+        pointsDeducted = true;
+      }
+
+      const itemsToStore = resolvedItems.map(({ stockBefore: _sb, ...rest }) => rest);
+
+      try {
+        await env.DB.prepare(`
+          INSERT INTO orders (
+            order_number, idempotency_key, idempotency_hash, is_test, status, status_label, payment_status, payment_due_at,
+            customer_name, customer_kana, customer_email, customer_phone,
+            postal_code, prefecture, address_line1, address_line2,
+            delivery_date, delivery_time, gift_wrapping, gift_style, gift_message,
+            payment_method, payment_method_label, payment_detail_json,
+            coupon_code, subtotal, discount, points_used, shipping_fee, gift_fee, payment_fee, tax_included, total,
+            items_json, created_at, updated_at, user_id, points_earned,
+            estimated_ship_date, estimated_delivery_range, cancel_deadline
+          ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?
+          )
+        `)
+          .bind(
+            orderNumber,
+            idempotencyKey || null,
+            idempotencyHash,
+            isTest,
+            status,
+            statusLabel,
+            paymentStatus,
+            paymentDueAt,
+            c.name.trim(),
+            (c.kana || "").trim(),
+            c.email.trim().toLowerCase(),
+            c.phone.trim(),
+            normalizedPostal,
+            c.prefecture.trim(),
+            c.addressLine1.trim(),
+            (c.addressLine2 || "").trim() || null,
+            deliveryDateRaw || null,
+            deliveryTime,
+            payload.delivery?.giftWrapping ? 1 : 0,
+            giftStyle,
+            giftMessage,
+            methodType,
+            paymentMethodLabel,
+            JSON.stringify(paymentDetail),
+            couponCodeApplied,
+            subtotal,
+            discount,
+            pointsUsed,
+            shippingFee,
+            giftFee,
+            paymentFee,
+            taxIncluded,
+            total,
+            JSON.stringify(itemsToStore),
+            todayJst.isoTimestamp,
+            todayJst.isoTimestamp,
+            user?.id || null,
+            pointsEarned,
+            schedule.shipIso,
+            schedule.deliveryRangeLabel,
+            schedule.cancelDeadlineIso
+          )
+          .run();
+      } catch (insertErr) {
+        // Clean atomic rollback of inventory & points on concurrent UNIQUE(idempotency_key) race or DB failure!
+        await rollbackInventory();
+        if (pointsDeducted && user && pointsUsed > 0) {
+          await env.DB.prepare("UPDATE users SET points = points + ? WHERE id = ?")
+            .bind(pointsUsed, user.id)
+            .run()
+            .catch(() => {});
+        }
+        if (idempotencyKey) {
+          const racedOrder = await env.DB.prepare("SELECT * FROM orders WHERE idempotency_key = ?")
+            .bind(idempotencyKey)
+            .first<OrderRow>();
+          if (racedOrder) {
+            if (racedOrder.idempotency_hash && racedOrder.idempotency_hash !== idempotencyHash) {
+              return jsonResponse({ error: "同一の冪等キーで異なる注文内容が競合しました。", code: "IDEMPOTENCY_CONFLICT" }, 409);
+            }
+            const [enriched] = await enrichOrders(env.DB, [racedOrder]);
+            return jsonResponse({ order: enriched, idempotentReplay: true }, 200);
+          }
+        }
+        throw insertErr;
+      }
+
+      // Mark single-use payment token as consumed so it can never be double-charged
+      if (resolvedPaymentToken && resolvedTokenType === "single_use") {
+        await env.DB.prepare("UPDATE payment_tokens SET used_order_number = ? WHERE token = ?")
+          .bind(orderNumber, resolvedPaymentToken)
+          .run()
+          .catch(() => {});
       }
 
       for (const d of deducted) {
@@ -2811,81 +4129,15 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
             d.beforeStock,
             Math.max(0, d.beforeStock - d.quantity),
             orderNumber,
-            c.email.trim().toLowerCase(),
-            "オンラインストア受注引当",
+            user?.id || "guest_order",
+            isTest === 1 ? "テスト受注引当" : "オンラインストア受注引当",
             todayJst.isoTimestamp
           )
           .run();
       }
 
-      const itemsToStore = resolvedItems.map(({ stockBefore: _sb, ...rest }) => rest);
-
-      await env.DB.prepare(`
-        INSERT INTO orders (
-          order_number, idempotency_key, status, status_label, payment_status, payment_due_at,
-          customer_name, customer_kana, customer_email, customer_phone,
-          postal_code, prefecture, address_line1, address_line2,
-          delivery_date, delivery_time, gift_wrapping, gift_style, gift_message,
-          payment_method, payment_method_label, payment_detail_json,
-          coupon_code, subtotal, discount, points_used, shipping_fee, gift_fee, payment_fee, tax_included, total,
-          items_json, created_at, updated_at, user_id, points_earned,
-          estimated_ship_date, estimated_delivery_range, cancel_deadline
-        ) VALUES (
-          ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?,
-          ?, ?, ?, ?,
-          ?, ?, ?, ?, ?,
-          ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?,
-          ?, ?, ?
-        )
-      `)
-        .bind(
-          orderNumber,
-          idempotencyKey || null,
-          status,
-          statusLabel,
-          paymentStatus,
-          paymentDueAt,
-          c.name.trim(),
-          (c.kana || "").trim(),
-          c.email.trim().toLowerCase(),
-          c.phone.trim(),
-          normalizedPostal,
-          c.prefecture.trim(),
-          c.addressLine1.trim(),
-          (c.addressLine2 || "").trim() || null,
-          deliveryDateRaw || null,
-          deliveryTime,
-          payload.delivery?.giftWrapping ? 1 : 0,
-          giftStyle,
-          giftMessage,
-          methodType,
-          paymentMethodLabel,
-          JSON.stringify(paymentDetail),
-          couponCodeApplied,
-          subtotal,
-          discount,
-          pointsUsed,
-          shippingFee,
-          giftFee,
-          paymentFee,
-          taxIncluded,
-          total,
-          JSON.stringify(itemsToStore),
-          todayJst.isoTimestamp,
-          todayJst.isoTimestamp,
-          user?.id || null,
-          pointsEarned,
-          schedule.shipIso,
-          schedule.deliveryRangeLabel,
-          schedule.cancelDeadlineIso
-        )
-        .run();
-
-      // Permanently record FIRST150 redemption by canonical email (prevents +alias & cancel-reuse abuse)
-      if (couponCodeApplied === "FIRST150") {
+      // Permanently record FIRST150 redemption by canonical email (production orders only)
+      if (couponCodeApplied === "FIRST150" && isTest === 0) {
         const canonEmail = canonicalizeEmail(c.email);
         await env.DB.prepare(
           "INSERT OR IGNORE INTO coupon_redemptions (coupon_code, canonical_email, order_number, status, created_at) VALUES ('FIRST150', ?, ?, 'redeemed', ?)"
@@ -2908,8 +4160,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
 
       const txnId = `TXN-${todayJst.compact}-${randomDigits(6)}`;
       await env.DB.prepare(`
-        INSERT INTO payment_transactions (transaction_id, order_number, txn_type, gateway, amount, currency, status, masked_account, auth_code, note, created_at)
-        VALUES (?, ?, ?, ?, ?, 'JPY', ?, ?, ?, ?, ?)
+        INSERT INTO payment_transactions (transaction_id, order_number, txn_type, gateway, amount, currency, status, masked_account, auth_code, note, created_at, is_test)
+        VALUES (?, ?, ?, ?, ?, 'JPY', ?, ?, ?, ?, ?, ?)
       `)
         .bind(
           txnId,
@@ -2921,16 +4173,13 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           txnMaskedAccount,
           txnAuthCode,
           txnType === "capture" ? "ご注文時決済確定" : `前払い入金待ち（期限：${dueJst.isoDate}）`,
-          todayJst.isoTimestamp
+          todayJst.isoTimestamp,
+          isTest
         )
         .run();
 
       if (user) {
-        // Deduct redeemed points immediately
-        if (pointsUsed > 0) {
-          await env.DB.prepare("UPDATE users SET points = MAX(0, points - ?) WHERE id = ?")
-            .bind(pointsUsed, user.id)
-            .run();
+        if (pointsDeducted && pointsUsed > 0) {
           await env.DB.prepare(
             "INSERT INTO point_transactions (user_id, order_number, points_delta, reason, created_at) VALUES (?, ?, ?, ?, ?)"
           )
@@ -2938,7 +4187,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
             .run();
         }
         // Only credit earned points to spendable balance when payment is captured (unpaid bank/konbini stay pending!)
-        if (paymentStatus === "captured" && pointsEarned > 0) {
+        if (isTest === 0 && paymentStatus === "captured" && pointsEarned > 0) {
           await env.DB.prepare("UPDATE users SET points = points + ?, first_coupon_used = 1 WHERE id = ?")
             .bind(pointsEarned, user.id)
             .run();
@@ -2953,24 +4202,59 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
               todayJst.isoTimestamp
             )
             .run();
-        } else {
+        } else if (isTest === 0) {
           await env.DB.prepare("UPDATE users SET first_coupon_used = 1 WHERE id = ?").bind(user.id).run();
         }
 
-        // STRICT OPT-IN: only persist checkout profile when user explicitly consented (saveProfile === true),
-        // and NEVER store CVV/CVC or raw full PAN (only masked last-4 + expiry)!
-        if (payload.saveProfile === true) {
+        // STRICT OPT-IN: persist ONLY tokenized card reference (`pm_mf_...`) + brand + last4 + exp; NEVER PAN or CVV!
+        if (payload.saveProfile === true && isTest === 0) {
           const prevSaved = await env.DB.prepare("SELECT * FROM user_saved_checkout WHERE user_id = ?")
             .bind(user.id)
             .first<SavedCheckoutRow>();
-          const safeCardMasked = normalizedCardDigits ? `•••• •••• •••• ${normalizedCardDigits.slice(-4)}` : prevSaved?.card_number || "";
+
+          let vaultToken = prevSaved?.payment_token || "";
+          let vaultBrand = prevSaved?.card_brand || "";
+          let vaultLast4 = prevSaved?.card_last4 || "";
+
+          if (methodType === "credit_card" && resolvedCardLast4) {
+            if (resolvedTokenType === "vault" && resolvedPaymentToken) {
+              vaultToken = resolvedPaymentToken;
+              vaultBrand = resolvedCardBrand;
+              vaultLast4 = resolvedCardLast4;
+            } else if (resolvedExpMonth > 0 && resolvedExpYear > 0) {
+              // Issue a fresh reusable vault token without ever storing PAN or CVV
+              vaultToken = `pm_mf_${randomBase64Url(24)}`;
+              vaultBrand = resolvedCardBrand;
+              vaultLast4 = resolvedCardLast4;
+              await env.DB.prepare(`
+                INSERT INTO payment_tokens (
+                  token, token_type, user_id, brand, last4, exp_month, exp_year,
+                  holder_name, fingerprint_hash, used_order_number, expires_at, created_at
+                ) VALUES (?, 'vault', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+              `)
+                .bind(
+                  vaultToken,
+                  user.id,
+                  vaultBrand,
+                  vaultLast4,
+                  resolvedExpMonth,
+                  resolvedExpYear,
+                  normalizedCardName,
+                  resolvedFingerprint || (await sha256Hex(`vault:${user.id}:${vaultLast4}:${normalizedCardExp}`)),
+                  Date.now() + 1000 * 60 * 60 * 24 * 365,
+                  todayJst.isoTimestamp
+                )
+                .run();
+            }
+          }
+
           await env.DB.prepare(`
             INSERT INTO user_saved_checkout (
               user_id, customer_name, customer_kana, customer_email, customer_phone,
               postal_code, prefecture, address_line1, address_line2, delivery_time,
-              payment_method, card_number, card_name, card_exp, card_csc, card_installments,
+              payment_method, payment_token, card_brand, card_last4, card_number, card_name, card_exp, card_csc, card_installments,
               paypay_phone, konbini_store, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
               customer_name = excluded.customer_name,
               customer_kana = excluded.customer_kana,
@@ -2982,7 +4266,10 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
               address_line2 = excluded.address_line2,
               delivery_time = excluded.delivery_time,
               payment_method = excluded.payment_method,
-              card_number = excluded.card_number,
+              payment_token = excluded.payment_token,
+              card_brand = excluded.card_brand,
+              card_last4 = excluded.card_last4,
+              card_number = '',
               card_name = excluded.card_name,
               card_exp = excluded.card_exp,
               card_csc = '',
@@ -3003,7 +4290,9 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
               (c.addressLine2 || "").trim(),
               deliveryTime,
               methodType,
-              safeCardMasked,
+              vaultToken,
+              vaultBrand,
+              vaultLast4,
               normalizedCardName || prevSaved?.card_name || "",
               normalizedCardExp || prevSaved?.card_exp || "",
               normalizedCardInstallments || prevSaved?.card_installments || "一括払い",
@@ -3016,13 +4305,22 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       }
 
       await writeAuditLog(env.DB, {
-        actor: c.email.trim().toLowerCase(),
+        actor: user?.id || c.email.trim().toLowerCase(),
         actorType: "customer",
         action: "order.created",
         resourceType: "order",
         resourceId: orderNumber,
         ipAddress: ip,
-        detail: { total, pointsUsed, shippingFee, isRemoteIsland: shippingCalc.isRemoteIsland, paymentMethod: methodType, itemCount: resolvedItems.length, txnId },
+        detail: {
+          total,
+          pointsUsed,
+          shippingFee,
+          isRemoteIsland: shippingCalc.isRemoteIsland,
+          paymentMethod: methodType,
+          itemCount: resolvedItems.length,
+          txnId,
+          isTest: isTest === 1,
+        },
       });
 
       const saved = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
@@ -3057,11 +4355,17 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           },
           todayJst.isoTimestamp
         );
+        if (isTest === 1) {
+          await env.DB.prepare("UPDATE order_emails SET is_test = 1 WHERE order_number = ?")
+            .bind(orderNumber)
+            .run()
+            .catch(() => {});
+        }
       }
 
       const enriched = saved ? (await enrichOrders(env.DB, [saved]))[0] : null;
       return jsonResponse(
-        { order: enriched || (formattedOrder ? { ...formattedOrder, emails: dispatchedEmails } : null) },
+        { order: enriched || (formattedOrder ? { ...formattedOrder, emails: dispatchedEmails } : null), isTest: isTest === 1 },
         201
       );
     }
@@ -3082,9 +4386,32 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const user = await getSessionUser(request, env);
       const orderNumber = (url.searchParams.get("orderNumber") || "").trim().toUpperCase();
       const rmaNumber = (url.searchParams.get("rmaNumber") || "").trim().toUpperCase();
+      const idempotencyKey = (url.searchParams.get("idempotencyKey") || "").trim().slice(0, 120);
       const email = (url.searchParams.get("email") || "").trim().toLowerCase();
       const limitParam = Math.max(1, Math.min(20, Number(url.searchParams.get("limit") || 10)));
       const offsetParam = Math.max(0, Number(url.searchParams.get("offset") || 0));
+
+      // Deterministic post-disconnect commit lookup by idempotencyKey (requires auth or matching email)
+      if (idempotencyKey) {
+        if (!user && !email) {
+          return jsonResponse({ error: "冪等キーによる注文確定確認にはログインまたはご注文時メールアドレスの指定が必要です。" }, 400);
+        }
+        const ordRow = await env.DB.prepare("SELECT * FROM orders WHERE idempotency_key = ?")
+          .bind(idempotencyKey)
+          .first<OrderRow>();
+        if (!ordRow) {
+          return jsonResponse({ orders: [], total: 0, committed: false, idempotencyKey }, 200);
+        }
+        const isAuthedOwner =
+          Boolean(user) &&
+          (ordRow.user_id === user!.id || ordRow.customer_email.toLowerCase() === user!.email.toLowerCase());
+        const emailOk = Boolean(email) && ordRow.customer_email.toLowerCase() === email;
+        if (!isAuthedOwner && !emailOk) {
+          return jsonResponse({ error: "照合情報が一致しませんでした。" }, 404);
+        }
+        const enriched = await enrichOrders(env.DB, [ordRow]);
+        return jsonResponse({ orders: enriched, total: 1, committed: true, idempotencyKey, offset: 0, limit: 1 });
+      }
 
       // RMA lookup by rmaNumber (+ auth or matching email)
       if (rmaNumber) {
@@ -3111,19 +4438,19 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         return jsonResponse({ orders: enriched, total: 1, offset: 0, limit: 1 });
       }
 
-      // Authenticated user can look up their own orders (with pagination)
+      // Authenticated user can look up their own production orders (with pagination)
       if (user && !orderNumber) {
         const userEmail = user.email.toLowerCase();
         if (email && email !== userEmail) {
           return jsonResponse({ error: "他のアカウントのメールアドレスでの照会は許可されていません。" }, 403);
         }
         const totalRow = await env.DB.prepare(
-          "SELECT COUNT(*) AS cnt FROM orders WHERE user_id = ? OR LOWER(customer_email) = ?"
+          "SELECT COUNT(*) AS cnt FROM orders WHERE COALESCE(is_test, 0) = 0 AND (user_id = ? OR LOWER(customer_email) = ?)"
         )
           .bind(user.id, userEmail)
           .first<{ cnt: number }>();
         const rows = await env.DB.prepare(
-          "SELECT * FROM orders WHERE user_id = ? OR LOWER(customer_email) = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
+          "SELECT * FROM orders WHERE COALESCE(is_test, 0) = 0 AND (user_id = ? OR LOWER(customer_email) = ?) ORDER BY created_at DESC LIMIT ? OFFSET ?"
         )
           .bind(user.id, userEmail, limitParam, offsetParam)
           .all<OrderRow>();
@@ -3217,11 +4544,25 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         );
       }
 
+      // Enforce 14:00 business-day cancel deadline for paid orders
+      if (order.status === "paid" && order.cancel_deadline) {
+        const deadlineMs = Date.parse(order.cancel_deadline);
+        if (Number.isFinite(deadlineMs) && Date.now() > deadlineMs) {
+          return jsonResponse(
+            {
+              error: `発送前キャンセル締切時刻（${order.cancel_deadline.slice(0, 16).replace("T", " ")} JST）を過ぎたためオンラインキャンセルできません。商品到着後の返品・交換申請（RMA）またはサポート窓口をご利用ください。`,
+              code: "CANCEL_DEADLINE_PASSED",
+            },
+            400
+          );
+        }
+      }
+
       const cancelResult = await executeOrderCancellation(
         env,
         order,
         reason,
-        user?.email || order.customer_email,
+        user?.id || order.customer_email,
         "customer",
         ip
       );
@@ -3268,8 +4609,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (!isOwner) {
         return jsonResponse({ error: "ご本人確認のため、ご注文時のメールアドレスを入力またはログインしてください。" }, 403);
       }
-      if (order.status === "cancelled" || order.status.startsWith("awaiting_")) {
-        return jsonResponse({ error: "キャンセル済み、またはご入金前のご注文は返品・保証申請の対象外です。" }, 400);
+      if (order.status === "cancelled" || order.status === "refunded" || order.status.startsWith("awaiting_")) {
+        return jsonResponse({ error: "キャンセル済み・返金済み、またはご入金前のご注文は返品・保証申請の対象外です。" }, 400);
       }
       // Must be shipped or delivered before RMA return/exchange/warranty can be filed!
       if (!["shipped", "delivered"].includes(order.status)) {
@@ -3284,19 +4625,6 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         );
       }
 
-      // Check duplicate active RMA
-      const existingRma = await env.DB.prepare(
-        "SELECT rma_number FROM return_requests WHERE order_number = ? AND status != 'rejected'"
-      )
-        .bind(orderNumber)
-        .first<{ rma_number: string }>();
-      if (existingRma) {
-        return jsonResponse(
-          { error: `このご注文にはすでに申請済みの返品受付番号（${existingRma.rma_number}）が存在します。重複申請はできません。` },
-          409
-        );
-      }
-
       // requestType is REQUIRED — never silently default to defect_exchange!
       const requestType = typeof body.requestType === "string" ? body.requestType.trim() : "";
       if (!requestType || !RMA_TYPE_LABELS[requestType]) {
@@ -3308,6 +4636,33 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           400
         );
       }
+
+      // Enforce statutory & published return/warranty deadlines based on delivery/shipment date
+      const baseAnchorIso = order.delivered_at || order.shipped_at || order.created_at;
+      const baseAnchorMs = Date.parse(baseAnchorIso);
+      const elapsedDays = Number.isFinite(baseAnchorMs) ? Math.floor((Date.now() - baseAnchorMs) / 86400_000) : 0;
+      const maxWindowDays =
+        requestType === "defect_exchange" || requestType === "defect_refund"
+          ? 14
+          : requestType === "customer_return"
+            ? 30
+            : 365;
+      if (elapsedDays > maxWindowDays) {
+        const policyLabel =
+          maxWindowDays === 14
+            ? "初期不良交換・返金（到着後14日以内）"
+            : maxWindowDays === 30
+              ? "お客様都合の返品・交換（到着後30日以内）"
+              : "1年間国内店舗保証（お買い上げ後365日以内）";
+        return jsonResponse(
+          {
+            error: `このご注文は基準日から${elapsedDays}日が経過しており、${policyLabel}の受付期限を超過しています。自然故障の場合は1年間保証またはサポート窓口へご相談ください。`,
+            code: "RMA_WINDOW_EXPIRED",
+          },
+          400
+        );
+      }
+
       const rawReasonDetail = typeof body.reasonDetail === "string" ? body.reasonDetail.trim() : "";
       if (rawReasonDetail.length < 5) {
         return jsonResponse({ error: "状況・理由の詳細を5文字以上でご入力ください。" }, 400);
@@ -3327,13 +4682,40 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         lineTotal: number;
       }>;
 
-      // Validate requested items (if provided) or evaluate full order items
-      let targetItems = orderedItems;
+      // Sum previously requested (non-rejected) RMA quantities per product to prevent over-returning across multiple RMAs
+      const priorRmas = await env.DB.prepare(
+        "SELECT rma_number, status, requested_items_json FROM return_requests WHERE order_number = ? AND status != 'rejected'"
+      )
+        .bind(orderNumber)
+        .all<{ rma_number: string; status: string; requested_items_json: string }>();
+
+      const activeOpenRma = (priorRmas.results || []).find((r) => ["requested", "approved", "received"].includes(r.status));
+      if (activeOpenRma) {
+        return jsonResponse(
+          { error: `このご注文には現在審査・処理中の返品受付番号（${activeOpenRma.rma_number}）が存在します。完了後に再申請いただくかサポートへご連絡ください。` },
+          409
+        );
+      }
+
+      const alreadyReturnedQty = new Map<string, number>();
+      for (const pr of priorRmas.results || []) {
+        try {
+          const pItems = JSON.parse(pr.requested_items_json || "[]") as Array<{ productId: string; quantity: number }>;
+          for (const pi of pItems) {
+            alreadyReturnedQty.set(pi.productId, (alreadyReturnedQty.get(pi.productId) || 0) + Number(pi.quantity || 0));
+          }
+        } catch {
+          // ignore malformed
+        }
+      }
+
+      // Validate requested items (if provided) or evaluate remaining returnable order items
+      let targetItems: typeof orderedItems = [];
       if (body.items !== undefined) {
         if (!Array.isArray(body.items) || body.items.length === 0) {
           return jsonResponse({ error: "返品対象商品（items）は1件以上指定してください。" }, 400);
         }
-        const validatedTargets: typeof orderedItems = [];
+        const seenProdIds = new Set<string>();
         for (const reqIt of body.items) {
           const found = orderedItems.find(
             (oi) => oi.productId === reqIt.productId || oi.sku === reqIt.productId
@@ -3344,16 +4726,33 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
               400
             );
           }
-          const rq = reqIt.quantity ?? found.quantity;
-          if (typeof rq !== "number" || !Number.isInteger(rq) || rq < 1 || rq > found.quantity) {
+          if (seenProdIds.has(found.productId)) {
+            return jsonResponse({ error: `同じ商品（${found.name}）が重複指定されています。数量をまとめて指定してください。` }, 400);
+          }
+          seenProdIds.add(found.productId);
+          const remainingReturnable = Math.max(0, found.quantity - (alreadyReturnedQty.get(found.productId) || 0));
+          const rq = reqIt.quantity ?? remainingReturnable;
+          if (typeof rq !== "number" || !Number.isInteger(rq) || rq < 1 || rq > remainingReturnable) {
             return jsonResponse(
-              { error: `「${found.name}」の返品数量は購入数（1〜${found.quantity}点）以内で指定してください。` },
+              {
+                error:
+                  remainingReturnable === 0
+                    ? `「${found.name}」はすでに全数返品・対応済みです。`
+                    : `「${found.name}」の返品数量は返品可能残数（1〜${remainingReturnable}点）以内で指定してください。`,
+              },
               400
             );
           }
-          validatedTargets.push({ ...found, quantity: rq, lineTotal: found.unitPrice * rq });
+          targetItems.push({ ...found, quantity: rq, lineTotal: found.unitPrice * rq });
         }
-        targetItems = validatedTargets;
+      } else {
+        for (const oi of orderedItems) {
+          const rem = Math.max(0, oi.quantity - (alreadyReturnedQty.get(oi.productId) || 0));
+          if (rem > 0) targetItems.push({ ...oi, quantity: rem, lineTotal: oi.unitPrice * rem });
+        }
+        if (targetItems.length === 0) {
+          return jsonResponse({ error: "このご注文の全商品はすでに返品・返金手続き済みです。" }, 409);
+        }
       }
 
       // Check product eligibility (consumables/hygiene excluded from 1-year electronics warranty; hygiene consumables noted)
@@ -3382,15 +4781,22 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const rmaNumber = generateHighEntropyCode("RMA");
       const shippingCostBearer = requestType === "customer_return" ? "customer" : "company";
 
-      // Customer-convenience return refunds ONLY discounted product price (NEVER shipping/payment/gift fees!)
+      // Accurate prorating: deduct proportional coupon discount AND points_used; cap at remaining refundable total!
       const selectedItemSubtotal = targetItems.reduce((s, i) => s + i.lineTotal, 0);
-      const proportionalDiscount =
-        order.subtotal > 0 ? Math.round((order.discount * selectedItemSubtotal) / order.subtotal) : 0;
+      const orderPointsUsed = Number(order.points_used || 0);
+      const totalOrderDeduction = order.discount + orderPointsUsed;
+      const proportionalDeduction =
+        order.subtotal > 0 ? Math.round((totalOrderDeduction * selectedItemSubtotal) / order.subtotal) : 0;
+      const remainingRefundable = Math.max(0, order.total - Number(order.refunded_amount || 0));
+      const isFullOrderSelected = selectedItemSubtotal >= order.subtotal;
+
       const estimatedRefundAmount =
         requestType === "defect_refund"
-          ? order.total
+          ? isFullOrderSelected
+            ? remainingRefundable
+            : Math.min(remainingRefundable, Math.max(0, selectedItemSubtotal - proportionalDeduction))
           : requestType === "customer_return"
-            ? Math.max(0, selectedItemSubtotal - proportionalDiscount)
+            ? Math.min(remainingRefundable, Math.max(0, selectedItemSubtotal - proportionalDeduction))
             : 0;
 
       const returnDeadline = getBusinessSafeDueDateJst(14).isoDate;
@@ -3553,6 +4959,12 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (!/[\p{L}\p{N}]/u.test(message)) {
         return jsonResponse({ error: "お問い合わせ本文には記号・絵文字以外の具体的な内容をご入力ください。" }, 400);
       }
+      if (/(?:\d[-\s]?){14,16}/.test(message.normalize("NFKC"))) {
+        return jsonResponse(
+          { error: "セキュリティ保護のため、お問い合わせ本文にクレジットカード番号・口座番号等の長い数列は記載しないでください。" },
+          400
+        );
+      }
 
       const rl = await checkRateLimit(env.DB, `inquiry:${ip}`, 12, 600);
       if (!rl.allowed) {
@@ -3570,6 +4982,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         return jsonResponse({ error: dedup.reason || "重複または連続送信が制限されました。" }, 429);
       }
 
+      const isTest = isAuthorizedTestRequest(request, env) ? 1 : 0;
       const todayJst = getJstDateParts(0);
       const ticketNumber = generateHighEntropyCode("INQ");
       // Calculate exact next business day reply estimate (accounting for Saturdays & 12/29-01/03 closure)
@@ -3578,8 +4991,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const replyDate = getJstDateParts(replyOff).isoDate;
 
       await env.DB.prepare(`
-        INSERT INTO inquiries (ticket_number, category, order_number, name, email, phone, message, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?)
+        INSERT INTO inquiries (ticket_number, category, order_number, name, email, phone, message, status, created_at, is_test)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, ?)
       `)
         .bind(
           ticketNumber,
@@ -3589,7 +5002,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           email,
           phone || null,
           message,
-          todayJst.isoTimestamp
+          todayJst.isoTimestamp,
+          isTest
         )
         .run();
 
@@ -3838,11 +5252,12 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         return jsonResponse({ error: dedup.reason || "重複または連続報告が制限されました。" }, 429);
       }
 
+      const isTest = isAuthorizedTestRequest(request, env) ? 1 : 0;
       const todayJst = getJstDateParts(0);
       const reportNumber = generateHighEntropyCode("SFR");
       await env.DB.prepare(`
-        INSERT INTO safety_reports (report_number, product_name, order_number, symptom_type, reporter_name, reporter_email, reporter_phone, details, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)
+        INSERT INTO safety_reports (report_number, product_name, order_number, symptom_type, reporter_name, reporter_email, reporter_phone, details, status, created_at, is_test)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?)
       `)
         .bind(
           reportNumber,
@@ -3853,7 +5268,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           reporterEmail,
           reporterPhone || null,
           details,
-          todayJst.isoTimestamp
+          todayJst.isoTimestamp,
+          isTest
         )
         .run();
 
@@ -3890,6 +5306,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
                  MAX(CASE WHEN r.is_official = 1 THEN 1 ELSE 0 END) AS has_official_reply
           FROM external_board_posts p
           LEFT JOIN external_board_replies r ON r.post_id = p.id
+          WHERE COALESCE(p.is_test, 0) = 0
           GROUP BY p.id
           ORDER BY ${orderClause}
           LIMIT 200
@@ -4021,6 +5438,13 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (bodyText.length < 5 || bodyText.length > 2000) {
         return jsonResponse({ error: "本文は5文字以上2,000文字以内で入力してください。" }, 400);
       }
+      const boardPiiErr = detectPublicPiiLeakage(`${title} ${bodyText}`, {
+        blockExternalUrls: true,
+        contextLabel: "社外掲示板の投稿",
+      });
+      if (boardPiiErr) {
+        return jsonResponse({ error: boardPiiErr }, 400);
+      }
 
       const rl = await checkRateLimit(env.DB, `board_post:${ip}`, 10, 600);
       if (!rl.allowed) {
@@ -4039,13 +5463,14 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         return jsonResponse({ error: dedup.reason || "重複または連続投稿が制限されました。" }, 429);
       }
 
+      const isTest = isAuthorizedTestRequest(request, env) ? 1 : 0;
       const nowJst = getJstDateParts(0).isoTimestamp;
       const deleteKeyHash = deleteKey ? await sha256Hex(`bdk:${deleteKey}`) : null;
       const res = await env.DB.prepare(`
-        INSERT INTO external_board_posts (category, title, body, author_name, author_role, author_key, is_official, is_pinned, status, upvotes, report_count, created_at, updated_at, delete_key_hash)
-        VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'open', 0, 0, ?, ?, ?)
+        INSERT INTO external_board_posts (category, title, body, author_name, author_role, author_key, is_official, is_pinned, status, upvotes, report_count, created_at, updated_at, delete_key_hash, is_test)
+        VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'open', 0, 0, ?, ?, ?, ?)
       `)
-        .bind(category.slice(0, 40), title, bodyText, authorName, authorRole.slice(0, 30), authorKey, nowJst, nowJst, deleteKeyHash)
+        .bind(category.slice(0, 40), title, bodyText, authorName, authorRole.slice(0, 30), authorKey, nowJst, nowJst, deleteKeyHash, isTest)
         .run();
 
       const id = Number(res.meta.last_row_id || 0);
@@ -4192,6 +5617,21 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       }
       if (bodyText.length < 2 || bodyText.length > 1500) {
         return jsonResponse({ error: "返信本文は2文字以上1,500文字以内で入力してください。" }, 400);
+      }
+      const replyPiiErr = detectPublicPiiLeakage(bodyText, {
+        blockExternalUrls: true,
+        contextLabel: "社外掲示板の返信",
+      });
+      if (replyPiiErr) {
+        return jsonResponse({ error: replyPiiErr }, 400);
+      }
+      const rl = await checkRateLimit(env.DB, `board_reply:${ip}`, 15, 600);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "短時間に多数の返信が検出されました。時間をおいてお試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
       }
       const user = await getSessionUser(request, env);
       const actorKey = user ? `u:${user.id}` : `ip:${await sha256Hex(ip)}`;

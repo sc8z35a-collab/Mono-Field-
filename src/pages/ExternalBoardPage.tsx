@@ -140,10 +140,13 @@ export function ExternalBoardPage({ user, savedCheckout, initialPostId, onNaviga
   const [actionNotice, setActionNotice] = useState("");
   const [copiedPermalink, setCopiedPermalink] = useState(false);
 
-  // ONLY prefill author name when signed in with Google
   useEffect(() => {
-    if (!user) return;
-    const defaultName = savedCheckout?.customerName || user.name || "";
+    if (!user) {
+      setAuthorName("");
+      setReplyAuthor("");
+      return;
+    }
+    const defaultName = (savedCheckout && !savedCheckout.locked ? savedCheckout.customerName : "") || user.name || "";
     if (defaultName) {
       if (!authorName) setAuthorName(defaultName);
       if (!replyAuthor) setReplyAuthor(defaultName);
