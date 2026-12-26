@@ -3,6 +3,11 @@ export interface ProductVariant {
   label: string;
   hex: string;
   stock: number;
+  price?: number;
+  color?: string;
+  image?: string;
+  specNote?: string;
+  unitPriceNote?: string;
 }
 
 export interface ProductImage {
@@ -29,6 +34,12 @@ export interface Product {
   englishName: string;
   category: string;
   price: number;
+  regularPrice?: number;
+  salePrice?: number | null;
+  currency?: "JPY";
+  taxIncluded?: boolean;
+  taxRate?: number;
+  taxAmount?: number;
   releaseDate: string;
   stock: number;
   salesCount: number;
@@ -48,6 +59,8 @@ export interface Product {
   avgRating: number;
 }
 
+export type ProductSummary = Product;
+
 export interface Review {
   id: number;
   productId: string;
@@ -60,6 +73,9 @@ export interface Review {
   verifiedPurchase: boolean;
   helpfulCount: number;
   createdAt: string;
+  updatedAt?: string | null;
+  userId?: string | null;
+  isOwn?: boolean;
 }
 
 export interface ProductDetailResponse {
@@ -110,12 +126,33 @@ export interface SavedCheckoutProfile {
   updatedAt: string;
 }
 
+export interface SavedAddressRecord {
+  id: string;
+  label: string;
+  customerName: string;
+  customerKana: string;
+  customerPhone: string;
+  postalCode: string;
+  prefecture: string;
+  addressLine1: string;
+  addressLine2: string;
+  isDefault: boolean;
+  updatedAt: string;
+}
+
 export interface CouponResult {
   valid: boolean;
   code: string | null;
   label: string;
   discount: number;
   message: string;
+  currency?: "JPY";
+  startsAt?: string;
+  expiresAt?: string;
+  minSubtotal?: number;
+  maxDiscount?: number | null;
+  roundingRule?: string;
+  bestAlternative?: { code: string; discount: number; reason: string } | null;
 }
 
 export interface OrderItem {
@@ -192,12 +229,19 @@ export interface OrderInquiryBrief {
 
 export interface OrderRecord {
   orderNumber: string;
+  invoiceNumber?: string;
+  currency?: "JPY";
+  taxRate?: number;
   status: string;
   statusLabel: string;
   paymentStatus?: string;
   paymentDueAt?: string | null;
+  paidAt?: string | null;
   trackingNumber?: string | null;
   carrier?: string | null;
+  estimatedShipDate?: string | null;
+  estimatedDeliveryRange?: string | null;
+  cancelDeadline?: string | null;
   shippedAt?: string | null;
   deliveredAt?: string | null;
   cancelledAt?: string | null;
@@ -217,6 +261,8 @@ export interface OrderRecord {
     date: string;
     time: string;
     giftWrapping: boolean;
+    giftStyle?: string;
+    giftMessage?: string;
   };
   paymentMethod: PaymentMethod;
   paymentMethodLabel: string;
@@ -224,12 +270,14 @@ export interface OrderRecord {
   couponCode: string | null;
   subtotal: number;
   discount: number;
+  pointsUsed?: number;
   shippingFee: number;
   giftFee: number;
   paymentFee: number;
   taxIncluded: number;
   total: number;
   pointsEarned: number;
+  pointsStatus?: "cancelled" | "pending_payment" | "confirmed";
   items: OrderItem[];
   emails?: OrderEmailRecord[];
   transactions?: PaymentTransactionRecord[];
@@ -247,6 +295,11 @@ export interface AuthUser {
   points: number;
   firstCouponUsed?: boolean;
   firstCouponEligible?: boolean;
+  newsletterSubscribed?: boolean;
+  preferences?: {
+    emailNotifications: boolean;
+    browsingHistoryEnabled: boolean;
+  };
 }
 
 export interface AuthMeResponse {
@@ -273,6 +326,7 @@ export interface AccountOverview {
   browsingHistory: Array<Product & { viewedAt: string }>;
   pointTransactions: PointTransaction[];
   savedCheckout: SavedCheckoutProfile | null;
+  addresses?: SavedAddressRecord[];
 }
 
 export interface SafetyNotice {
@@ -296,11 +350,13 @@ export interface BoardPost {
   authorRole: string;
   isOfficial: boolean;
   isPinned: boolean;
-  status: "open" | "answered" | "resolved";
+  isLocked?: boolean;
+  status: "open" | "answered" | "resolved" | "notice";
   upvotes: number;
   reportCount: number;
   replyCount: number;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface BoardReply {

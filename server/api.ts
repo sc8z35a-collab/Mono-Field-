@@ -19,10 +19,43 @@ import { handleMcpRequest } from "./mcp";
 import {
   applySecurityHeaders,
   checkRateLimit,
+  getBusinessSafeDueDateJst,
   getClientIp,
+  isBusinessDayJst,
   verifyCsrfOrigin,
   writeAuditLog,
 } from "./security";
+import {
+  calculateShippingFee,
+  canonicalizeEmail,
+  detectCardBrand as detectCardBrandSpec,
+  detectReviewProhibitedContent,
+  generateHighEntropyCode,
+  getShippingScheduleJst,
+  hasEmojiOrControl,
+  isConsumableOrHygieneProduct,
+  isOfficialImpersonation,
+  isValidCardholderName,
+  isValidCustomerKana,
+  isValidCustomerName,
+  isValidEmail,
+  isValidJapaneseMobilePhone,
+  isValidJapanesePhone,
+  isValidLuhn,
+  isValidOrderNumberFormat,
+  isValidPostalCode,
+  isValidRmaNumberFormat,
+  normalizePostalCode,
+  VALID_BOARD_CATEGORIES,
+  VALID_DELIVERY_TIMES,
+  VALID_INQUIRY_CATEGORIES,
+  VALID_INSTALLMENTS,
+  VALID_KONBINI_STORES,
+  VALID_PREFECTURES,
+  VALID_SAFETY_SYMPTOMS,
+  validateCardExpiry,
+  validateDeliveryDate,
+} from "./validation";
 
 export interface ApiEnv extends MailEnv, AdminEnv {
   DB: D1Database;
@@ -149,8 +182,11 @@ interface OrderRow {
   coupon_code: string | null;
   subtotal: number;
   discount: number;
+  points_used?: number;
   shipping_fee: number;
   gift_fee: number;
+  gift_style?: string;
+  gift_message?: string;
   payment_fee: number;
   tax_included: number;
   total: number;
@@ -159,12 +195,15 @@ interface OrderRow {
   updated_at?: string | null;
   user_id?: string | null;
   points_earned?: number;
+  estimated_ship_date?: string | null;
+  estimated_delivery_range?: string | null;
+  cancel_deadline?: string | null;
 }
 
 interface CartItemInput {
   productId: string;
-  variantCode: string;
-  variantLabel: string;
+  variantCode?: string;
+  variantLabel?: string;
   quantity: number;
 }
 
@@ -173,7 +212,7 @@ interface CreateOrderInput {
   items: CartItemInput[];
   customer: {
     name: string;
-    kana: string;
+    kana?: string;
     email: string;
     phone: string;
     postalCode: string;
@@ -185,8 +224,12 @@ interface CreateOrderInput {
     date?: string;
     time: string;
     giftWrapping: boolean;
+    giftStyle?: string;
+    giftMessage?: string;
   };
   couponCode?: string;
+  pointsToUse?: number;
+  saveProfile?: boolean;
   payment: {
     method: "credit_card" | "paypay" | "bank_transfer" | "konbini";
     cardNumber?: string;
@@ -205,20 +248,12 @@ const BANK_TRANSFER_INFO = {
   bankName: "三菱UFJ銀行",
   bankCode: "0005",
   branchName: "渋谷明治通支店",
-  branchCode: "168",
+  branchCode: "470",
   accountType: "普通",
   accountNumber: "4829103",
   accountHolder: "カ）モノフィールド",
   accountHolderFull: "株式会社Mono FIELD",
 };
-
-const VALID_KONBINI_STORES = [
-  "セブン-イレブン",
-  "ローソン",
-  "ファミリーマート",
-  "ミニストップ",
-  "セイコーマート",
-] as const;
 
 const FREE_SHIPPING_THRESHOLD = 3000;
 const STANDARD_SHIPPING_FEE = 660;
@@ -232,7 +267,6 @@ const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
 export function baseHeaders(extra?: Record<string, string>): Headers {
   const h = new Headers({
-    "X-Robots-Tag": "noindex, nofollow",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
   });
@@ -247,12 +281,14 @@ export function withSecurityHeaders(response: Response): Response {
 }
 
 function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  const bytes = new TextEncoder().encode(JSON.stringify(data));
   const h = baseHeaders({
     "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": String(bytes.byteLength),
     "Cache-Control": "no-store",
     ...extraHeaders,
   });
-  return applySecurityHeaders(new Response(JSON.stringify(data), { status, headers: h }));
+  return applySecurityHeaders(new Response(bytes, { status, headers: h }), { noindex: true });
 }
 
 function randomDigits(length: number): string {
@@ -432,6 +468,25 @@ async function verifyFirebaseIdToken(
 }
 
 async function getSessionUser(request: Request, env: ApiEnv): Promise<UserRow | null> {
+  // 1. Check Authorization: Bearer <token> (for authenticated MCP / API clients)
+  const authHeader = request.headers.get("Authorization") || "";
+  if (authHeader.toLowerCase().startsWith("bearer ")) {
+    const rawBearer = authHeader.slice(7).trim();
+    if (rawBearer) {
+      const tokenHash = await sha256Hex(rawBearer);
+      const row = await env.DB.prepare(`
+        SELECT u.*
+        FROM mcp_api_tokens t
+        INNER JOIN users u ON u.id = t.user_id
+        WHERE t.token_hash = ?
+      `)
+        .bind(tokenHash)
+        .first<UserRow>();
+      if (row) return row;
+    }
+  }
+
+  // 2. Check session cookie
   const cookies = parseCookies(request);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken) return null;
@@ -446,6 +501,51 @@ async function getSessionUser(request: Request, env: ApiEnv): Promise<UserRow | 
     .bind(tokenHash, nowMs)
     .first<UserRow>();
   return row || null;
+}
+
+async function checkDuplicateAndCooldown(
+  db: D1Database,
+  scope: string,
+  actorKey: string,
+  contentFingerprint: string,
+  cooldownSec = 12,
+  dedupWindowSec = 600
+): Promise<{ ok: boolean; reason?: string }> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  try {
+    const cooldownKey = `cd:${actorKey}`;
+    const cdRow = await db
+      .prepare("SELECT created_at_sec FROM submission_dedup WHERE scope = ? AND fingerprint = ?")
+      .bind(scope, cooldownKey)
+      .first<{ created_at_sec: number }>();
+    if (cdRow && nowSec - cdRow.created_at_sec < cooldownSec) {
+      return { ok: false, reason: "連続投稿は制限されています。数秒おいてから再度お試しください。" };
+    }
+
+    const dupRow = await db
+      .prepare("SELECT created_at_sec FROM submission_dedup WHERE scope = ? AND fingerprint = ?")
+      .bind(scope, contentFingerprint)
+      .first<{ created_at_sec: number }>();
+    if (dupRow && nowSec - dupRow.created_at_sec < dedupWindowSec) {
+      return { ok: false, reason: "同一内容の重複投稿が検出されました。" };
+    }
+
+    await db
+      .prepare(
+        "INSERT INTO submission_dedup (scope, fingerprint, created_at_sec) VALUES (?, ?, ?) ON CONFLICT(scope, fingerprint) DO UPDATE SET created_at_sec = excluded.created_at_sec"
+      )
+      .bind(scope, cooldownKey, nowSec)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO submission_dedup (scope, fingerprint, created_at_sec) VALUES (?, ?, ?) ON CONFLICT(scope, fingerprint) DO UPDATE SET created_at_sec = excluded.created_at_sec"
+      )
+      .bind(scope, contentFingerprint, nowSec)
+      .run();
+    return { ok: true };
+  } catch {
+    return { ok: true };
+  }
 }
 
 function formatSavedCheckout(row: SavedCheckoutRow | null) {
@@ -464,7 +564,8 @@ function formatSavedCheckout(row: SavedCheckoutRow | null) {
     cardNumber: row.card_number || "",
     cardName: row.card_name || "",
     cardExp: row.card_exp || "",
-    cardCsc: row.card_csc || "",
+    // Security Code (CVV/CVC) is NEVER persisted or returned from server storage
+    cardCsc: "",
     cardInstallments: row.card_installments || "一括払い",
     paypayPhone: row.paypay_phone || "",
     konbiniStore: row.konbini_store || "セブン-イレブン",
@@ -534,13 +635,13 @@ async function reconcileUserPoints(env: ApiEnv, user: UserRow): Promise<number> 
       .first<{ bal: number }>();
     const authoritativePoints = Math.max(0, Number(sumRow?.bal ?? 0));
 
-    // Also synchronize first_coupon_used flag if user has any non-cancelled order
+    // Synchronize first_coupon_used strictly from committed non-cancelled orders (so failed/aborted attempts never burn FIRST150)
     const orderCntRow = await env.DB.prepare(
       "SELECT COUNT(*) AS cnt FROM orders WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) = ?)"
     )
       .bind(user.id, emailLower)
       .first<{ cnt: number }>();
-    const shouldMarkFirstUsed = (orderCntRow?.cnt ?? 0) > 0 ? 1 : user.first_coupon_used;
+    const shouldMarkFirstUsed = (orderCntRow?.cnt ?? 0) > 0 ? 1 : 0;
 
     if (authoritativePoints !== user.points || shouldMarkFirstUsed !== user.first_coupon_used) {
       await env.DB.prepare("UPDATE users SET points = ?, first_coupon_used = ? WHERE id = ?")
@@ -561,36 +662,83 @@ async function isFirstOrderCouponEligible(
   user: UserRow | null,
   email?: string
 ): Promise<boolean> {
-  const normalizedInputEmail = (email || "").trim().toLowerCase();
+  const rawEmails: string[] = [];
+  if (email && email.trim()) rawEmails.push(email.trim().toLowerCase());
   if (user) {
-    if (user.first_coupon_used === 1) return false;
+    rawEmails.push(user.email.toLowerCase());
     const saved = await env.DB.prepare(
       "SELECT customer_email FROM user_saved_checkout WHERE user_id = ?"
     )
       .bind(user.id)
       .first<{ customer_email: string }>();
-    const savedEmail = (saved?.customer_email || "").trim().toLowerCase();
-    const emailsToCheck = Array.from(
-      new Set([user.email.toLowerCase(), savedEmail, normalizedInputEmail].filter(Boolean))
-    );
-    const ph = emailsToCheck.map(() => "?").join(",");
-    const prior = await env.DB.prepare(
-      `SELECT COUNT(*) as cnt FROM orders WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) IN (${ph}))`
-    )
-      .bind(user.id, ...emailsToCheck)
-      .first<{ cnt: number }>();
-    return (prior?.cnt ?? 0) === 0;
+    if (saved?.customer_email) rawEmails.push(saved.customer_email.trim().toLowerCase());
   }
-  if (normalizedInputEmail) {
-    const prior = await env.DB.prepare(
-      "SELECT COUNT(*) as cnt FROM orders WHERE status != 'cancelled' AND LOWER(customer_email) = ?"
-    )
-      .bind(normalizedInputEmail)
-      .first<{ cnt: number }>();
-    return (prior?.cnt ?? 0) === 0;
+
+  const uniqueEmails = Array.from(new Set(rawEmails.filter(Boolean)));
+  const canonicalEmails = Array.from(new Set(uniqueEmails.map((e) => canonicalizeEmail(e))));
+
+  // 1. Check permanent coupon_redemptions ledger by canonical email (survives cancellation & +alias)
+  if (canonicalEmails.length > 0) {
+    try {
+      const cph = canonicalEmails.map(() => "?").join(",");
+      const redeemed = await env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM coupon_redemptions WHERE coupon_code = 'FIRST150' AND canonical_email IN (${cph})`
+      )
+        .bind(...canonicalEmails)
+        .first<{ cnt: number }>();
+      if ((redeemed?.cnt ?? 0) > 0) return false;
+    } catch {
+      // table may not exist in older local snapshot
+    }
   }
+
+  // 2. Check existing orders (by user_id, exact email, or canonical email match)
+  if (user) {
+    if (user.first_coupon_used === 1) return false;
+    const ph = uniqueEmails.map(() => "?").join(",");
+    const prior = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM orders WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) IN (${ph}))`
+    )
+      .bind(user.id, ...uniqueEmails)
+      .first<{ cnt: number }>();
+    if ((prior?.cnt ?? 0) > 0) return false;
+  }
+
+  if (canonicalEmails.length > 0) {
+    const recent = await env.DB.prepare(
+      "SELECT customer_email FROM orders WHERE status != 'cancelled' OR UPPER(COALESCE(coupon_code, '')) = 'FIRST150' ORDER BY created_at DESC LIMIT 500"
+    ).all<{ customer_email: string }>();
+    const canonSet = new Set(canonicalEmails);
+    for (const row of recent.results || []) {
+      if (canonSet.has(canonicalizeEmail(row.customer_email))) {
+        return false;
+      }
+    }
+  }
+
   return true;
 }
+
+async function isMemberEligibleForMember3(
+  env: ApiEnv,
+  user: UserRow | null,
+  email?: string
+): Promise<boolean> {
+  if (user) return true;
+  const cleanEmail = (email || "").trim().toLowerCase();
+  if (!cleanEmail || !isValidEmail(cleanEmail)) return false;
+  const [sub, uRow] = await Promise.all([
+    env.DB.prepare("SELECT 1 AS ok FROM newsletter_subscribers WHERE LOWER(email) = ?")
+      .bind(cleanEmail)
+      .first<{ ok: number }>(),
+    env.DB.prepare("SELECT 1 AS ok FROM users WHERE LOWER(email) = ?")
+      .bind(cleanEmail)
+      .first<{ ok: number }>(),
+  ]);
+  return Boolean(sub?.ok || uRow?.ok);
+}
+
+const MEMBER3_MAX_DISCOUNT = 3000;
 
 async function evaluateCoupon(
   env: ApiEnv,
@@ -604,70 +752,220 @@ async function evaluateCoupon(
   label: string;
   discount: number;
   message: string;
+  currency: "JPY";
+  startsAt?: string;
+  expiresAt?: string;
+  maxUsesPerUser?: number;
+  remainingUses?: number;
+  stackable: boolean;
+  eligibleScope: string;
+  minSubtotal?: number;
+  maxDiscount?: number | null;
+  roundingRule?: string;
+  bestAlternative?: { code: string; discount: number; reason: string } | null;
 }> {
   const code = (rawCode || "").trim().toUpperCase();
+  const baseMeta = {
+    currency: "JPY" as const,
+    stackable: false,
+    eligibleScope: "全商品対象（送料・決済手数料・ギフト梱包料は割引対象外）",
+  };
+
   if (!code) {
-    return { valid: true, code: null, label: "", discount: 0, message: "" };
+    return {
+      ...baseMeta,
+      valid: false,
+      code: null,
+      label: "",
+      discount: 0,
+      message: "クーポンコードを入力してください。",
+    };
   }
+  if (typeof subtotal !== "number" || !Number.isFinite(subtotal) || !Number.isInteger(subtotal) || subtotal < 1) {
+    return {
+      ...baseMeta,
+      valid: false,
+      code,
+      label: "",
+      discount: 0,
+      message: "商品小計は1円以上の整数（税込）で指定してください。",
+    };
+  }
+
+  // Compute optimal alternative hint
+  const computeBestAlt = (currentCode: string, currentDiscount: number, firstEligible: boolean, memberEligible: boolean) => {
+    const candidates: Array<{ code: string; discount: number; reason: string }> = [];
+    if (subtotal >= 6000 && currentCode !== "MF1000") {
+      candidates.push({ code: "MF1000", discount: 1000, reason: "税込6,000円以上のご注文で1,000円OFF" });
+    }
+    if (firstEligible && currentCode !== "FIRST150") {
+      candidates.push({ code: "FIRST150", discount: Math.min(150, subtotal), reason: "初回ご注文限定150円OFF" });
+    }
+    if (memberEligible && subtotal >= 34 && currentCode !== "MEMBER3") {
+      const m3 = Math.min(MEMBER3_MAX_DISCOUNT, Math.floor(subtotal * 0.03));
+      candidates.push({ code: "MEMBER3", discount: m3, reason: `会員特典3%OFF（-¥${m3.toLocaleString("ja-JP")}）` });
+    }
+    candidates.sort((a, b) => b.discount - a.discount);
+    const top = candidates[0];
+    return top && top.discount > currentDiscount ? top : null;
+  };
+
   if (code === "FIRST150") {
-    const eligible = await isFirstOrderCouponEligible(env, user, email);
-    if (!eligible) {
+    const label = "初回ご注文限定 150円OFF（お一人様1回限り）";
+    const cleanEmail = (email || "").trim().toLowerCase();
+    if (!user && (!cleanEmail || !isValidEmail(cleanEmail))) {
       return {
+        ...baseMeta,
         valid: false,
         code,
-        label: "初回ご注文限定 150円OFF",
+        label,
         discount: 0,
-        message: "すでに当ストアでのご注文履歴があるため、初回ご注文限定クーポン（FIRST150）はご利用いただけません。",
+        startsAt: "2026-01-01",
+        expiresAt: "2027-12-31",
+        maxUsesPerUser: 1,
+        remainingUses: 0,
+        minSubtotal: 1,
+        maxDiscount: 150,
+        message: "初回ご注文限定クーポン（FIRST150）の適用判定には、ログインまたは有効なメールアドレスの指定が必要です。",
+      };
+    }
+    const eligible = await isFirstOrderCouponEligible(env, user, cleanEmail);
+    if (!eligible) {
+      return {
+        ...baseMeta,
+        valid: false,
+        code,
+        label,
+        discount: 0,
+        startsAt: "2026-01-01",
+        expiresAt: "2027-12-31",
+        maxUsesPerUser: 1,
+        remainingUses: 0,
+        minSubtotal: 1,
+        maxDiscount: 150,
+        message: "すでに当ストアでのご利用履歴（同一正規化メールアドレス含む）があるため、初回ご注文限定クーポン（FIRST150）はご利用いただけません。",
       };
     }
     const discount = Math.min(150, subtotal);
+    const memberOk = await isMemberEligibleForMember3(env, user, cleanEmail);
     return {
+      ...baseMeta,
       valid: true,
       code,
-      label: "初回ご注文限定 150円OFF（1回限り）",
+      label,
       discount,
-      message: "初回ご注文限定 150円OFFクーポンを適用しました。",
+      startsAt: "2026-01-01",
+      expiresAt: "2027-12-31",
+      maxUsesPerUser: 1,
+      remainingUses: 1,
+      minSubtotal: 1,
+      maxDiscount: 150,
+      message: `初回ご注文限定クーポン（-¥${discount.toLocaleString("ja-JP")}）を適用しました。`,
+      bestAlternative: computeBestAlt(code, discount, true, memberOk),
     };
   }
+
   if (code === "MF1000") {
+    const label = "オンライン限定 1,000円OFF（税込6,000円以上対象）";
     if (subtotal < 6000) {
+      const shortage = 6000 - subtotal;
       return {
+        ...baseMeta,
         valid: false,
         code,
-        label: "1,000円OFFクーポン",
+        label,
         discount: 0,
-        message: "クーポン「MF1000」は商品小計 6,000円（税込）以上のご注文でご利用いただけます。",
+        startsAt: "2026-01-01",
+        expiresAt: "2027-03-31",
+        maxUsesPerUser: 1,
+        remainingUses: 1,
+        minSubtotal: 6000,
+        maxDiscount: 1000,
+        message: `クーポン「MF1000」は商品小計 税込6,000円以上でご利用いただけます（あと ¥${shortage.toLocaleString("ja-JP")} 不足）。`,
       };
     }
+    const memberOk = await isMemberEligibleForMember3(env, user, email);
     return {
+      ...baseMeta,
       valid: true,
       code,
-      label: "オンライン限定 1,000円OFF（税込6,000円以上対象）",
+      label,
       discount: 1000,
-      message: "1,000円割引クーポンを適用しました。",
+      startsAt: "2026-01-01",
+      expiresAt: "2027-03-31",
+      maxUsesPerUser: 1,
+      remainingUses: 1,
+      minSubtotal: 6000,
+      maxDiscount: 1000,
+      message: "オンライン限定 1,000円OFFクーポン（-¥1,000・有効期限2027年3月31日）を適用しました。",
+      bestAlternative: computeBestAlt(code, 1000, false, memberOk),
     };
   }
+
   if (code === "MEMBER3") {
-    const discount = Math.floor(subtotal * 0.03);
+    const label = "ニュースレター・会員特典 3%OFF（端数切捨・上限¥3,000）";
+    const memberEligible = await isMemberEligibleForMember3(env, user, email);
+    if (!memberEligible) {
+      return {
+        ...baseMeta,
+        valid: false,
+        code,
+        label,
+        discount: 0,
+        startsAt: "2026-01-01",
+        expiresAt: "2027-12-31",
+        minSubtotal: 34,
+        maxDiscount: MEMBER3_MAX_DISCOUNT,
+        roundingRule: "小数点以下切り捨て（上限¥3,000）",
+        message: "クーポン「MEMBER3」はGoogleログイン会員またはニュースレター登録済みメールアドレス限定です。ログインまたは登録済みメールをご指定ください。",
+      };
+    }
+    const rawDiscount = Math.floor(subtotal * 0.03);
+    if (rawDiscount < 1) {
+      return {
+        ...baseMeta,
+        valid: false,
+        code,
+        label,
+        discount: 0,
+        startsAt: "2026-01-01",
+        expiresAt: "2027-12-31",
+        minSubtotal: 34,
+        maxDiscount: MEMBER3_MAX_DISCOUNT,
+        roundingRule: "小数点以下切り捨て（上限¥3,000）",
+        message: "3%割引は小数点以下切り捨てのため、商品小計 税込34円以上から適用可能です。",
+      };
+    }
+    const discount = Math.min(MEMBER3_MAX_DISCOUNT, rawDiscount);
+    const firstOk = await isFirstOrderCouponEligible(env, user, email);
     return {
+      ...baseMeta,
       valid: true,
       code,
-      label: "ニュースレター会員特典 3%OFF",
+      label,
       discount,
-      message: `3%割引クーポン（-¥${discount.toLocaleString("ja-JP")}）を適用しました。`,
+      startsAt: "2026-01-01",
+      expiresAt: "2027-12-31",
+      minSubtotal: 34,
+      maxDiscount: MEMBER3_MAX_DISCOUNT,
+      roundingRule: "小数点以下切り捨て（上限¥3,000）",
+      message: `会員特典 3%OFFクーポン（-¥${discount.toLocaleString("ja-JP")}・端数切捨・上限¥3,000）を適用しました。`,
+      bestAlternative: computeBestAlt(code, discount, firstOk, true),
     };
   }
+
   return {
+    ...baseMeta,
     valid: false,
     code,
     label: "",
     discount: 0,
-    message: "入力されたクーポンコードは無効か、有効期限が切れています。",
+    message: `入力されたクーポンコード「${code}」は無効か、有効期限が切れています。`,
   };
 }
 
 function formatProduct(row: ProductRow) {
-  let images: Array<{ url: string; label: string }> = [{ url: row.image_url, label: "メイン" }];
+  let images: Array<{ url: string; label: string }> = [{ url: row.image_url, label: "メイン外観" }];
   if (row.images_json) {
     try {
       const parsed = JSON.parse(row.images_json) as Array<{ url: string; label: string }>;
@@ -676,6 +974,7 @@ function formatProduct(row: ProductRow) {
       // keep fallback single image
     }
   }
+  const taxAmount = Math.floor((row.price * 10) / 110);
   return {
     id: row.id,
     slug: row.slug || row.id,
@@ -685,6 +984,12 @@ function formatProduct(row: ProductRow) {
     englishName: row.english_name,
     category: row.category,
     price: row.price,
+    regularPrice: row.price,
+    salePrice: null,
+    currency: "JPY" as const,
+    taxIncluded: true,
+    taxRate: 0.1,
+    taxAmount,
     releaseDate: row.release_date,
     stock: row.stock,
     salesCount: Number(row.sales_count ?? 0),
@@ -706,14 +1011,34 @@ function formatProduct(row: ProductRow) {
 }
 
 function formatOrder(row: OrderRow) {
+  const isCancelled = row.status === "cancelled";
+  const isUnpaid = row.status.startsWith("awaiting_");
+  const pointsUsed = Number(row.points_used || 0);
+  const pointsEarned = isCancelled
+    ? 0
+    : Number(row.points_earned ?? calculatePoints(Math.max(0, row.subtotal - row.discount - pointsUsed)));
+  const pointsStatus: "cancelled" | "pending_payment" | "confirmed" = isCancelled
+    ? "cancelled"
+    : isUnpaid
+      ? "pending_payment"
+      : "confirmed";
+  const normalizedStatusLabel =
+    row.status === "paid" ? "注文受付済（決済完了・出荷手配待ち）" : row.status_label;
+
   return {
     orderNumber: row.order_number,
+    invoiceNumber: "T5011001154829",
+    currency: "JPY" as const,
+    taxRate: 0.1,
     status: row.status,
-    statusLabel: row.status_label,
-    paymentStatus: row.payment_status || (row.status.startsWith("awaiting_") ? "pending" : "captured"),
+    statusLabel: normalizedStatusLabel,
+    paymentStatus: row.payment_status || (isUnpaid ? "pending" : isCancelled ? "voided" : "captured"),
     paymentDueAt: row.payment_due_at || null,
     trackingNumber: row.tracking_number || null,
     carrier: row.carrier || "ヤマト運輸 宅急便",
+    estimatedShipDate: row.estimated_ship_date || null,
+    estimatedDeliveryRange: row.estimated_delivery_range || null,
+    cancelDeadline: row.cancel_deadline || null,
     shippedAt: row.shipped_at || null,
     deliveredAt: row.delivered_at || null,
     cancelledAt: row.cancelled_at || null,
@@ -733,6 +1058,8 @@ function formatOrder(row: OrderRow) {
       date: row.delivery_date || "",
       time: row.delivery_time,
       giftWrapping: row.gift_wrapping === 1,
+      giftStyle: row.gift_style || "standard",
+      giftMessage: row.gift_message || "",
     },
     paymentMethod: row.payment_method,
     paymentMethodLabel: row.payment_method_label,
@@ -740,12 +1067,14 @@ function formatOrder(row: OrderRow) {
     couponCode: row.coupon_code,
     subtotal: row.subtotal,
     discount: row.discount,
+    pointsUsed,
     shippingFee: row.shipping_fee,
     giftFee: row.gift_fee,
     paymentFee: row.payment_fee,
     taxIncluded: row.tax_included,
     total: row.total,
-    pointsEarned: Number(row.points_earned ?? calculatePoints(row.subtotal - row.discount)),
+    pointsEarned,
+    pointsStatus,
     items: JSON.parse(row.items_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at || row.created_at,
@@ -1038,8 +1367,35 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       return jsonResponse(
         { loggedOut: true },
         200,
-        { "Set-Cookie": buildCookie(SESSION_COOKIE_NAME, "", url, 0) }
+        {
+          "Set-Cookie": buildCookie(SESSION_COOKIE_NAME, "", url, 0),
+          "Clear-Site-Data": '"cookies"',
+        }
       );
+    }
+
+    // Personal MCP Bearer Token Management (for authenticated Google users)
+    if (method === "POST" && path === "/api/account/mcp-token") {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const body = (await request.json().catch(() => ({}))) as { label?: string };
+      const label = (body.label || "Personal MCP Client").trim().slice(0, 60);
+      const rawToken = `mf_tok_${randomBase64Url(24)}`;
+      const tokenHash = await sha256Hex(rawToken);
+      const nowJst = getJstDateParts().isoTimestamp;
+      await env.DB.prepare(
+        "INSERT INTO mcp_api_tokens (token_hash, user_id, label, created_at) VALUES (?, ?, ?, ?)"
+      )
+        .bind(tokenHash, user.id, label, nowJst)
+        .run();
+      return jsonResponse({ token: rawToken, label, createdAt: nowJst }, 201);
+    }
+
+    if (method === "DELETE" && path === "/api/account/mcp-token") {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      await env.DB.prepare("DELETE FROM mcp_api_tokens WHERE user_id = ?").bind(user.id).run();
+      return jsonResponse({ revoked: true });
     }
 
     // =========================================================================
@@ -1085,10 +1441,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         b.cardNumber !== undefined
           ? (b.cardNumber || "").replace(/\D/g, "").slice(0, 16)
           : prev?.card_number || "";
-      const cleanCsc =
-        b.cardCsc !== undefined
-          ? (b.cardCsc || "").replace(/\D/g, "").slice(0, 3)
-          : prev?.card_csc || "";
+      // CVV/CVC is NEVER persisted to server storage
+      const cleanCsc = "";
       const nowJst = getJstDateParts().isoTimestamp;
 
       await env.DB.prepare(`
@@ -1159,8 +1513,33 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     if (method === "DELETE" && path === "/api/account/saved-checkout") {
       const user = await getSessionUser(request, env);
       if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const scope = (url.searchParams.get("scope") || "all").toLowerCase();
+      if (scope === "payment") {
+        await env.DB.prepare(
+          `UPDATE user_saved_checkout
+           SET card_number = '', card_name = '', card_exp = '', card_csc = '', card_installments = '一括払い',
+               paypay_phone = '', konbini_store = '', updated_at = ?
+           WHERE user_id = ?`
+        )
+          .bind(getJstDateParts().isoTimestamp, user.id)
+          .run();
+        const savedCheckout = await getSavedCheckoutForUser(env, user.id);
+        return jsonResponse({ deleted: true, scope: "payment", savedCheckout });
+      }
+      if (scope === "address") {
+        await env.DB.prepare(
+          `UPDATE user_saved_checkout
+           SET customer_name = '', customer_kana = '', customer_phone = '', postal_code = '',
+               prefecture = '東京都', address_line1 = '', address_line2 = '', updated_at = ?
+           WHERE user_id = ?`
+        )
+          .bind(getJstDateParts().isoTimestamp, user.id)
+          .run();
+        const savedCheckout = await getSavedCheckoutForUser(env, user.id);
+        return jsonResponse({ deleted: true, scope: "address", savedCheckout });
+      }
       await env.DB.prepare("DELETE FROM user_saved_checkout WHERE user_id = ?").bind(user.id).run();
-      return jsonResponse({ deleted: true, savedCheckout: null });
+      return jsonResponse({ deleted: true, scope: "all", savedCheckout: null });
     }
 
     if (method === "GET" && path === "/api/account/overview") {
@@ -1171,7 +1550,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
 
       const syncedPoints = await reconcileUserPoints(env, user);
 
-      const [ordersRes, wishlistRes, historyRes, pointTxRes, savedCheckout] = await Promise.all([
+      const [ordersRes, wishlistRes, historyRes, pointTxRes, savedCheckout, subRow, prefRow, addrRes] = await Promise.all([
         env.DB.prepare(
           "SELECT * FROM orders WHERE user_id = ? OR LOWER(customer_email) = ? ORDER BY created_at DESC LIMIT 50"
         )
@@ -1201,11 +1580,34 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           .bind(user.id)
           .all<ProductRow & { viewed_at: string }>(),
         env.DB.prepare(
-          "SELECT id, order_number, points_delta, reason, created_at FROM point_transactions WHERE user_id = ? ORDER BY id DESC LIMIT 40"
+          "SELECT id, order_number, points_delta, reason, created_at FROM point_transactions WHERE user_id = ? ORDER BY id DESC LIMIT 60"
         )
           .bind(user.id)
           .all<{ id: number; order_number: string | null; points_delta: number; reason: string; created_at: string }>(),
         getSavedCheckoutForUser(env, user.id),
+        env.DB.prepare("SELECT 1 AS ok FROM newsletter_subscribers WHERE LOWER(email) = ?")
+          .bind(user.email.toLowerCase())
+          .first<{ ok: number }>(),
+        env.DB.prepare("SELECT email_notifications, browsing_history_enabled FROM users WHERE id = ?")
+          .bind(user.id)
+          .first<{ email_notifications?: number; browsing_history_enabled?: number }>()
+          .catch(() => null),
+        env.DB.prepare("SELECT * FROM user_addresses WHERE user_id = ? ORDER BY is_default DESC, updated_at DESC")
+          .bind(user.id)
+          .all<{
+            id: string;
+            label: string;
+            customer_name: string;
+            customer_kana: string;
+            customer_phone: string;
+            postal_code: string;
+            prefecture: string;
+            address_line1: string;
+            address_line2: string;
+            is_default: number;
+            updated_at: string;
+          }>()
+          .catch(() => ({ results: [] })),
       ]);
 
       const firstCouponEligible = await isFirstOrderCouponEligible(env, user);
@@ -1221,6 +1623,11 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           points: syncedPoints,
           firstCouponUsed: user.first_coupon_used === 1 || !firstCouponEligible,
           firstCouponEligible,
+          newsletterSubscribed: Boolean(subRow?.ok),
+          preferences: {
+            emailNotifications: (prefRow?.email_notifications ?? 1) === 1,
+            browsingHistoryEnabled: (prefRow?.browsing_history_enabled ?? 1) === 1,
+          },
         },
         orders: enrichedOrders,
         wishlist: (wishlistRes.results || []).map((row) => ({
@@ -1239,7 +1646,164 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           createdAt: tx.created_at,
         })),
         savedCheckout,
+        addresses: (addrRes.results || []).map((a) => ({
+          id: a.id,
+          label: a.label,
+          customerName: a.customer_name,
+          customerKana: a.customer_kana,
+          customerPhone: a.customer_phone,
+          postalCode: a.postal_code,
+          prefecture: a.prefecture,
+          addressLine1: a.address_line1,
+          addressLine2: a.address_line2,
+          isDefault: a.is_default === 1,
+          updatedAt: a.updated_at,
+        })),
       });
+    }
+
+    if (method === "PUT" && path === "/api/account/preferences") {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const b = (await request.json()) as { emailNotifications?: boolean; browsingHistoryEnabled?: boolean };
+      const emailNotif = b.emailNotifications === false ? 0 : 1;
+      const histEnabled = b.browsingHistoryEnabled === false ? 0 : 1;
+      await env.DB.prepare(
+        "UPDATE users SET email_notifications = ?, browsing_history_enabled = ? WHERE id = ?"
+      )
+        .bind(emailNotif, histEnabled, user.id)
+        .run();
+      return jsonResponse({
+        preferences: {
+          emailNotifications: emailNotif === 1,
+          browsingHistoryEnabled: histEnabled === 1,
+        },
+        message: "通知・履歴設定を更新しました。",
+      });
+    }
+
+    if (method === "POST" && path === "/api/account/addresses") {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const b = (await request.json()) as {
+        label?: string;
+        customerName?: string;
+        customerKana?: string;
+        customerPhone?: string;
+        postalCode?: string;
+        prefecture?: string;
+        addressLine1?: string;
+        addressLine2?: string;
+        isDefault?: boolean;
+      };
+      if (!b.customerName?.trim() || !b.postalCode?.trim() || !b.prefecture?.trim() || !b.addressLine1?.trim()) {
+        return jsonResponse({ error: "お届け先氏名・郵便番号・都道府県・市区町村番地は必須です。" }, 400);
+      }
+      if (!isValidPostalCode(b.postalCode)) {
+        return jsonResponse({ error: "郵便番号は7桁（例：150-0002）で入力してください。" }, 400);
+      }
+      if (!VALID_PREFECTURES.has(b.prefecture.trim())) {
+        return jsonResponse({ error: "都道府県を正しく選択してください。" }, 400);
+      }
+      if (b.customerPhone && !isValidJapanesePhone(b.customerPhone)) {
+        return jsonResponse({ error: "電話番号の形式が正しくありません。" }, 400);
+      }
+      const nowJst = getJstDateParts().isoTimestamp;
+      const addrId = `addr_${randomBase64Url(8)}`;
+      if (b.isDefault) {
+        await env.DB.prepare("UPDATE user_addresses SET is_default = 0 WHERE user_id = ?").bind(user.id).run();
+      }
+      await env.DB.prepare(
+        `INSERT INTO user_addresses (id, user_id, label, customer_name, customer_kana, customer_phone, postal_code, prefecture, address_line1, address_line2, is_default, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          addrId,
+          user.id,
+          (b.label || "自宅").trim().slice(0, 30),
+          b.customerName.trim().slice(0, 60),
+          (b.customerKana || "").trim().slice(0, 60),
+          (b.customerPhone || "").trim().slice(0, 20),
+          normalizePostalCode(b.postalCode),
+          b.prefecture.trim(),
+          b.addressLine1.trim().slice(0, 140),
+          (b.addressLine2 || "").trim().slice(0, 140),
+          b.isDefault ? 1 : 0,
+          nowJst,
+          nowJst
+        )
+        .run();
+      return jsonResponse({ ok: true, id: addrId, message: "お届け先住所を追加しました。" }, 201);
+    }
+
+    const addrDelMatch = path.match(/^\/api\/account\/addresses\/([a-zA-Z0-9_-]+)$/);
+    if (method === "DELETE" && addrDelMatch) {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      await env.DB.prepare("DELETE FROM user_addresses WHERE id = ? AND user_id = ?")
+        .bind(addrDelMatch[1], user.id)
+        .run();
+      return jsonResponse({ deleted: true });
+    }
+
+    if (method === "GET" && path === "/api/account/export") {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const [ordersRes, wlRes, histRes, ptRes, savedCheckout] = await Promise.all([
+        env.DB.prepare("SELECT * FROM orders WHERE user_id = ? OR LOWER(customer_email) = ? ORDER BY created_at DESC")
+          .bind(user.id, user.email.toLowerCase())
+          .all<OrderRow>(),
+        env.DB.prepare("SELECT product_id, created_at FROM wishlist WHERE user_id = ?").bind(user.id).all(),
+        env.DB.prepare("SELECT product_id, viewed_at FROM browsing_history WHERE user_id = ?").bind(user.id).all(),
+        env.DB.prepare("SELECT order_number, points_delta, reason, created_at FROM point_transactions WHERE user_id = ?").bind(user.id).all(),
+        getSavedCheckoutForUser(env, user.id),
+      ]);
+      return jsonResponse({
+        exportedAt: getJstDateParts().isoTimestamp,
+        account: { id: user.id, email: user.email, name: user.name, points: user.points, createdAt: user.created_at },
+        savedCheckout,
+        wishlist: wlRes.results || [],
+        browsingHistory: histRes.results || [],
+        pointTransactions: ptRes.results || [],
+        orders: (ordersRes.results || []).map(formatOrder),
+      });
+    }
+
+    if (method === "DELETE" && path === "/api/account") {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      const body = (await request.json().catch(() => ({}))) as { confirm?: boolean };
+      if (body.confirm !== true) {
+        return jsonResponse({ error: "退会・Google連携解除の実行には確認フラグ（confirm: true）が必要です。" }, 400);
+      }
+      await Promise.all([
+        env.DB.prepare("DELETE FROM user_saved_checkout WHERE user_id = ?").bind(user.id).run(),
+        env.DB.prepare("DELETE FROM user_addresses WHERE user_id = ?").bind(user.id).run().catch(() => {}),
+        env.DB.prepare("DELETE FROM wishlist WHERE user_id = ?").bind(user.id).run(),
+        env.DB.prepare("DELETE FROM browsing_history WHERE user_id = ?").bind(user.id).run(),
+        env.DB.prepare("DELETE FROM mcp_api_tokens WHERE user_id = ?").bind(user.id).run(),
+        env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user.id).run(),
+        env.DB.prepare("DELETE FROM newsletter_subscribers WHERE LOWER(email) = ?").bind(user.email.toLowerCase()).run(),
+        env.DB.prepare("UPDATE users SET deleted_at = ?, name = '退会済みユーザー', picture = NULL WHERE id = ?")
+          .bind(getJstDateParts().isoTimestamp, user.id)
+          .run(),
+      ]);
+      await writeAuditLog(env.DB, {
+        actor: user.email,
+        actorType: "customer",
+        action: "account.deleted",
+        resourceType: "user",
+        resourceId: user.id,
+        ipAddress: ip,
+      });
+      return jsonResponse(
+        { deleted: true, message: "退会およびGoogleアカウント連携の解除を完了しました（法令保存対象の注文会計記録を除く全データを削除済み）。" },
+        200,
+        {
+          "Set-Cookie": `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+          "Clear-Site-Data": '"cookies"',
+        }
+      );
     }
 
     if (method === "POST" && path === "/api/account/wishlist/toggle") {
@@ -1293,6 +1857,13 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (!user) {
         return jsonResponse({ recorded: false }, 200);
       }
+      const pref = await env.DB.prepare("SELECT browsing_history_enabled FROM users WHERE id = ?")
+        .bind(user.id)
+        .first<{ browsing_history_enabled?: number }>()
+        .catch(() => null);
+      if (pref && pref.browsing_history_enabled === 0) {
+        return jsonResponse({ recorded: false, reason: "disabled" }, 200);
+      }
       const body = (await request.json()) as { productId?: string };
       const rawId = (body.productId || "").trim();
       if (!rawId) return jsonResponse({ error: "商品IDが指定されていません。" }, 400);
@@ -1311,6 +1882,16 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .run();
 
       return jsonResponse({ recorded: true });
+    }
+
+    const histDelSingleMatch = path.match(/^\/api\/account\/history\/([a-z0-9-]+)$/i);
+    if (method === "DELETE" && histDelSingleMatch) {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "ログインが必要です。" }, 401);
+      await env.DB.prepare("DELETE FROM browsing_history WHERE user_id = ? AND product_id = ?")
+        .bind(user.id, histDelSingleMatch[1])
+        .run();
+      return jsonResponse({ deleted: true, productId: histDelSingleMatch[1] });
     }
 
     if (method === "DELETE" && path === "/api/account/history") {
@@ -1439,7 +2020,56 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
 
     const postReviewMatch = path.match(/^\/api\/products\/([a-z0-9-]+)\/reviews$/i);
     if (method === "POST" && postReviewMatch) {
-      const rl = await checkRateLimit(env.DB, `review:${ip}`, 10, 600);
+      const idOrSlug = postReviewMatch[1].toLowerCase();
+      const exists = await env.DB.prepare(
+        "SELECT id, variants_json FROM products WHERE LOWER(id) = ? OR LOWER(slug) = ? OR LOWER(sku) = ?"
+      )
+        .bind(idOrSlug, idOrSlug, idOrSlug)
+        .first<{ id: string; variants_json: string }>();
+      if (!exists) return jsonResponse({ error: "対象の商品が見つかりません。" }, 404);
+
+      const body = (await request.json()) as {
+        authorName?: unknown;
+        authorMeta?: unknown;
+        variantPurchased?: unknown;
+        rating?: unknown;
+        title?: unknown;
+        body?: unknown;
+        orderEmail?: unknown;
+      };
+
+      const authorName = typeof body.authorName === "string" ? body.authorName.trim() : "";
+      const authorMeta = typeof body.authorMeta === "string" ? body.authorMeta.trim() : "";
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      const reviewBody = typeof body.body === "string" ? body.body.trim() : "";
+
+      // Reject string/boolean/float rating strictly
+      if (typeof body.rating !== "number" || !Number.isInteger(body.rating) || body.rating < 1 || body.rating > 5) {
+        return jsonResponse({ error: "評価は1〜5の整数値で指定してください。" }, 400);
+      }
+      const rating = body.rating;
+
+      if (!authorName || !title || !reviewBody) {
+        return jsonResponse({ error: "ニックネーム・評価（1〜5）・タイトル・本文をすべて入力してください。" }, 400);
+      }
+      if (authorName.length > 32) {
+        return jsonResponse({ error: "ニックネームは32文字以内で入力してください。" }, 400);
+      }
+      if (isOfficialImpersonation(authorName, authorMeta)) {
+        return jsonResponse({ error: "運営・公式・購入確認済みを装うニックネームや属性は使用できません。" }, 400);
+      }
+      if (title.length > 80) {
+        return jsonResponse({ error: "レビュータイトルは80文字以内で入力してください。" }, 400);
+      }
+      if (reviewBody.length < 5 || reviewBody.length > 1000) {
+        return jsonResponse({ error: "レビュー本文は5文字以上1,000文字以内で入力してください。" }, 400);
+      }
+      const piiViolation = detectReviewProhibitedContent(`${title} ${reviewBody}`);
+      if (piiViolation) {
+        return jsonResponse({ error: piiViolation }, 400);
+      }
+
+      const rl = await checkRateLimit(env.DB, `review:${ip}`, 15, 600);
       if (!rl.allowed) {
         return jsonResponse(
           { error: "短時間に多くのレビュー投稿が検出されました。しばらく時間をおいてお試しください。" },
@@ -1447,39 +2077,73 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           { "Retry-After": String(rl.retryAfterSec) }
         );
       }
-      const idOrSlug = postReviewMatch[1].toLowerCase();
-      const exists = await env.DB.prepare("SELECT id, variants_json FROM products WHERE LOWER(id) = ? OR LOWER(slug) = ?")
-        .bind(idOrSlug, idOrSlug)
-        .first<{ id: string; variants_json: string }>();
-      if (!exists) return jsonResponse({ error: "対象の商品が見つかりません。" }, 404);
 
-      const body = (await request.json()) as {
-        authorName?: string;
-        authorMeta?: string;
-        variantPurchased?: string;
-        rating?: number;
-        title?: string;
-        body?: string;
-      };
-
-      const authorName = (body.authorName || "").trim().slice(0, 32);
-      const authorMeta = (body.authorMeta || "東京都・30代").trim().slice(0, 32);
-      const rating = Number(body.rating);
-      const title = (body.title || "").trim().slice(0, 80);
-      const reviewBody = (body.body || "").trim().slice(0, 1200);
-      const variants = JSON.parse(exists.variants_json) as Array<{ label: string }>;
-      const variantPurchased = (body.variantPurchased || variants[0]?.label || "").trim().slice(0, 60);
-
-      if (!authorName || !title || !reviewBody || !Number.isInteger(rating) || rating < 1 || rating > 5) {
-        return jsonResponse({ error: "ニックネーム・評価（1〜5）・タイトル・本文を正しく入力してください。" }, 400);
+      const user = await getSessionUser(request, env);
+      const actorKey = user ? `u:${user.id}` : `ip:${await sha256Hex(ip)}`;
+      const contentFp = await sha256Hex(`rev:${exists.id}:${title.toLowerCase()}:${reviewBody.toLowerCase()}`);
+      const dedup = await checkDuplicateAndCooldown(env.DB, "review", actorKey, contentFp, 10, 600);
+      if (!dedup.ok) {
+        return jsonResponse({ error: dedup.reason || "重複または連続投稿が制限されました。" }, 429);
       }
 
-      const today = getJstDateParts().isoDate;
+      // Check ACTUAL purchase history before marking verified_purchase = 1 (and do NOT auto-assign a variant when unprovided!)
+      let verifiedPurchase = 0;
+      let matchedOrderVariant = "";
+      const buyerEmail = (
+        user?.email || (typeof body.orderEmail === "string" ? body.orderEmail.trim().toLowerCase() : "")
+      ).toLowerCase();
+      if (user || (buyerEmail && isValidEmail(buyerEmail))) {
+        const bought = await env.DB.prepare(
+          `SELECT items_json FROM orders
+           WHERE status != 'cancelled' AND (user_id = ? OR LOWER(customer_email) = ?)
+           ORDER BY created_at DESC LIMIT 30`
+        )
+          .bind(user?.id || "__none__", buyerEmail || "__none__")
+          .all<{ items_json: string }>();
+        for (const row of bought.results || []) {
+          try {
+            const items = JSON.parse(row.items_json) as Array<{ productId?: string; variantLabel?: string }>;
+            const found = items.find((i) => i.productId === exists.id);
+            if (found) {
+              verifiedPurchase = 1;
+              matchedOrderVariant = found.variantLabel || "";
+              break;
+            }
+          } catch {
+            // ignore malformed
+          }
+        }
+      }
+
+      const reqVar = typeof body.variantPurchased === "string" ? body.variantPurchased.trim() : "";
+      const variants = JSON.parse(exists.variants_json || "[]") as Array<{ code: string; label: string }>;
+      let variantPurchased = "";
+      if (reqVar) {
+        const matched = variants.find(
+          (v) => v.label.toLowerCase() === reqVar.toLowerCase() || v.code.toLowerCase() === reqVar.toLowerCase()
+        );
+        variantPurchased = (matched ? matched.label : reqVar).slice(0, 60);
+      } else if (verifiedPurchase === 1 && matchedOrderVariant) {
+        variantPurchased = matchedOrderVariant.slice(0, 60);
+      }
+
+      const nowJst = getJstDateParts().isoTimestamp;
       const insertRes = await env.DB.prepare(`
-        INSERT INTO reviews (product_id, author_name, author_meta, variant_purchased, rating, title, body, verified_purchase, helpful_count, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
+        INSERT INTO reviews (product_id, author_name, author_meta, variant_purchased, rating, title, body, verified_purchase, helpful_count, created_at, user_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
       `)
-        .bind(exists.id, authorName, authorMeta, variantPurchased, rating, title, reviewBody, today)
+        .bind(
+          exists.id,
+          authorName,
+          authorMeta.slice(0, 32),
+          variantPurchased,
+          rating,
+          title,
+          reviewBody,
+          verifiedPurchase,
+          nowJst,
+          user?.id || null
+        )
         .run();
 
       const insertedId = insertRes.meta?.last_row_id ?? 0;
@@ -1489,35 +2153,111 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
             id: insertedId,
             productId: exists.id,
             authorName,
-            authorMeta,
+            authorMeta: authorMeta.slice(0, 32),
             variantPurchased,
             rating,
             title,
             body: reviewBody,
-            verifiedPurchase: true,
+            verifiedPurchase: verifiedPurchase === 1,
             helpfulCount: 0,
-            createdAt: today,
+            createdAt: nowJst,
+            isOwn: Boolean(user),
           },
         },
         201
       );
     }
 
+    const reviewManageMatch = path.match(/^\/api\/reviews\/(\d+)$/);
+    if ((method === "PUT" || method === "DELETE") && reviewManageMatch) {
+      const user = await getSessionUser(request, env);
+      if (!user) return jsonResponse({ error: "レビューの編集・削除にはログインが必要です。" }, 401);
+      const reviewId = Number(reviewManageMatch[1]);
+      const rev = await env.DB.prepare("SELECT id, user_id FROM reviews WHERE id = ?")
+        .bind(reviewId)
+        .first<{ id: number; user_id: string | null }>();
+      if (!rev) return jsonResponse({ error: "レビューが見つかりません。" }, 404);
+      if (rev.user_id !== user.id) return jsonResponse({ error: "ご自身が投稿したレビューのみ編集・削除できます。" }, 403);
+
+      if (method === "DELETE") {
+        await env.DB.prepare("DELETE FROM reviews WHERE id = ?").bind(reviewId).run();
+        return jsonResponse({ deleted: true, id: reviewId });
+      }
+      const b = (await request.json()) as { title?: unknown; body?: unknown; rating?: unknown };
+      const title = typeof b.title === "string" ? b.title.trim() : "";
+      const bodyText = typeof b.body === "string" ? b.body.trim() : "";
+      if (!title || title.length > 80 || bodyText.length < 5 || bodyText.length > 1000) {
+        return jsonResponse({ error: "タイトル（80文字以内）と本文（5〜1,000文字）を正しく入力してください。" }, 400);
+      }
+      if (typeof b.rating !== "number" || !Number.isInteger(b.rating) || b.rating < 1 || b.rating > 5) {
+        return jsonResponse({ error: "評価は1〜5の整数で指定してください。" }, 400);
+      }
+      const piiErr = detectReviewProhibitedContent(`${title} ${bodyText}`);
+      if (piiErr) return jsonResponse({ error: piiErr }, 400);
+      await env.DB.prepare("UPDATE reviews SET title = ?, body = ?, rating = ?, updated_at = ? WHERE id = ?")
+        .bind(title, bodyText, b.rating, getJstDateParts().isoTimestamp, reviewId)
+        .run();
+      return jsonResponse({ updated: true, id: reviewId, title, body: bodyText, rating: b.rating });
+    }
+
     const helpfulMatch = path.match(/^\/api\/reviews\/(\d+)\/helpful$/);
     if (method === "POST" && helpfulMatch) {
       const reviewId = Number(helpfulMatch[1]);
+      const exists = await env.DB.prepare("SELECT helpful_count FROM reviews WHERE id = ?")
+        .bind(reviewId)
+        .first<{ helpful_count: number }>();
+      if (!exists) return jsonResponse({ error: "レビューが見つかりません。" }, 404);
+
+      const user = await getSessionUser(request, env);
+      const body = (await request.json().catch(() => ({}))) as { voterId?: string; action?: "vote" | "undo" | "toggle" };
+      const voterKey = user
+        ? `u:${user.id}`
+        : `ip:${await sha256Hex(`${ip}:${body.voterId || request.headers.get("X-Mcp-Session-Id") || ""}`)}`;
+
+      if (body.action === "undo" || body.action === "toggle") {
+        const del = await env.DB.prepare(
+          "DELETE FROM content_votes WHERE target_type = 'review_helpful' AND target_id = ? AND voter_key = ?"
+        )
+          .bind(reviewId, voterKey)
+          .run();
+        if (del.meta && Number(del.meta.changes || 0) > 0) {
+          await env.DB.prepare("UPDATE reviews SET helpful_count = MAX(0, helpful_count - 1) WHERE id = ?")
+            .bind(reviewId)
+            .run();
+          const updated = await env.DB.prepare("SELECT helpful_count FROM reviews WHERE id = ?")
+            .bind(reviewId)
+            .first<{ helpful_count: number }>();
+          return jsonResponse({ id: reviewId, voted: false, helpfulCount: updated?.helpful_count ?? Math.max(0, exists.helpful_count - 1) });
+        }
+        if (body.action === "undo") {
+          return jsonResponse({ id: reviewId, voted: false, helpfulCount: exists.helpful_count });
+        }
+      }
+
+      const voteInsert = await env.DB.prepare(
+        "INSERT OR IGNORE INTO content_votes (target_type, target_id, voter_key, created_at) VALUES ('review_helpful', ?, ?, ?)"
+      )
+        .bind(reviewId, voterKey, getJstDateParts().isoTimestamp)
+        .run();
+
+      if (!voteInsert.meta || Number(voteInsert.meta.changes || 0) === 0) {
+        return jsonResponse(
+          { error: "このレビューにはすでに「役に立った」を投票済みです。", id: reviewId, voted: true, helpfulCount: exists.helpful_count },
+          409
+        );
+      }
+
       await env.DB.prepare("UPDATE reviews SET helpful_count = helpful_count + 1 WHERE id = ?")
         .bind(reviewId)
         .run();
       const updated = await env.DB.prepare("SELECT helpful_count FROM reviews WHERE id = ?")
         .bind(reviewId)
         .first<{ helpful_count: number }>();
-      if (!updated) return jsonResponse({ error: "レビューが見つかりません。" }, 404);
-      return jsonResponse({ id: reviewId, helpfulCount: updated.helpful_count });
+      return jsonResponse({ id: reviewId, voted: true, helpfulCount: updated?.helpful_count ?? exists.helpful_count + 1 });
     }
 
     // =========================================================================
-    // 3. COUPONS & LIVE FIRST-ORDER ELIGIBILITY
+    // 3. COUPONS & LIVE FIRST-ORDER ELIGIBILITY (Rate-limited anti-brute-force)
     // =========================================================================
     if (method === "GET" && path === "/api/coupons/eligibility") {
       const user = await getSessionUser(request, env);
@@ -1527,10 +2267,30 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     }
 
     if (method === "POST" && path === "/api/coupons/validate") {
+      const rl = await checkRateLimit(env.DB, `coupon:${ip}`, 30, 60);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { valid: false, code: null, label: "", discount: 0, message: "クーポン照会の試行回数が上限に達しました。しばらく時間をおいて再度お試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
       const user = await getSessionUser(request, env);
-      const body = (await request.json()) as { code?: string; subtotal?: number; email?: string };
-      const subtotal = Math.max(0, Number(body.subtotal || 0));
-      const result = await evaluateCoupon(env, body.code, subtotal, user, body.email);
+      const body = (await request.json()) as { code?: unknown; subtotal?: unknown; email?: string };
+      const rawCode = typeof body.code === "string" ? body.code.trim() : "";
+      if (!rawCode) {
+        return jsonResponse(
+          { valid: false, code: null, label: "", discount: 0, message: "クーポンコードを入力してください。" },
+          400
+        );
+      }
+      if (typeof body.subtotal !== "number" || !Number.isFinite(body.subtotal) || !Number.isInteger(body.subtotal) || body.subtotal < 1) {
+        return jsonResponse(
+          { valid: false, code: rawCode.toUpperCase(), label: "", discount: 0, message: "商品小計は1円以上の整数で指定してください。" },
+          400
+        );
+      }
+      const result = await evaluateCoupon(env, rawCode, body.subtotal, user, body.email);
       return jsonResponse(result, result.valid ? 200 : 400);
     }
 
@@ -1538,23 +2298,8 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     // 4. COMMERCIAL ORDERS: IDEMPOTENCY, ATOMIC WMS STOCK, PAYMENT LEDGER & EMAILS
     // =========================================================================
     if (method === "POST" && path === "/api/orders") {
-      const rl = await checkRateLimit(env.DB, `order:${ip}`, 12, 300);
-      if (!rl.allowed) {
-        return jsonResponse(
-          { error: "ご注文の連続送信が制限されました。数分後に再度お試しください。" },
-          429,
-          { "Retry-After": String(rl.retryAfterSec) }
-        );
-      }
-
-      let user = await getSessionUser(request, env);
+      const user = await getSessionUser(request, env);
       const payload = (await request.json()) as CreateOrderInput;
-      if (!user && payload.accountEmail?.trim()) {
-        user =
-          (await env.DB.prepare("SELECT * FROM users WHERE LOWER(email) = ?")
-            .bind(payload.accountEmail.trim().toLowerCase())
-            .first<UserRow>()) || null;
-      }
 
       // Idempotency protection against duplicate submit / network retries
       const idempotencyKey = (
@@ -1575,19 +2320,54 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       }
 
       if (!Array.isArray(payload.items) || payload.items.length === 0) {
-        return jsonResponse({ error: "カートに商品が入っていません。" }, 400);
+        return jsonResponse({ error: "カートに商品が入っていません。", field: "items" }, 400);
       }
 
       const c = payload.customer;
-      if (
-        !c?.name?.trim() ||
-        !c?.email?.trim() ||
-        !c?.phone?.trim() ||
-        !c?.postalCode?.trim() ||
-        !c?.prefecture?.trim() ||
-        !c?.addressLine1?.trim()
-      ) {
-        return jsonResponse({ error: "お届け先情報の必須項目をすべてご入力ください。" }, 400);
+      const missingFields: string[] = [];
+      if (!c?.name?.trim()) missingFields.push("お名前");
+      if (!c?.email?.trim()) missingFields.push("メールアドレス");
+      if (!c?.phone?.trim()) missingFields.push("電話番号");
+      if (!c?.postalCode?.trim()) missingFields.push("郵便番号");
+      if (!c?.prefecture?.trim()) missingFields.push("都道府県");
+      if (!c?.addressLine1?.trim()) missingFields.push("市区町村・番地");
+      if (missingFields.length > 0) {
+        return jsonResponse(
+          { error: `お届け先情報の必須項目（${missingFields.join("・")}）をご入力ください。`, fields: missingFields },
+          400
+        );
+      }
+      if (!isValidCustomerName(c.name)) {
+        return jsonResponse({ error: "お名前に絵文字や制御文字は使用できません。正しくご入力ください。", field: "customer.name" }, 400);
+      }
+      if (c.kana && !isValidCustomerKana(c.kana)) {
+        return jsonResponse({ error: "フリガナは全角カタカナ（またはひらがな）で入力してください（英字・絵文字不可）。", field: "customer.kana" }, 400);
+      }
+      if (!isValidEmail(c.email)) {
+        return jsonResponse({ error: "メールアドレスの形式が正しくありません（半角英数字・空白不可）。", field: "customer.email" }, 400);
+      }
+      if (!isValidJapanesePhone(c.phone)) {
+        return jsonResponse({ error: "電話番号は日本の国内形式（0から始まる10〜11桁の半角数字・ハイフン可、+81不可）で入力してください。", field: "customer.phone" }, 400);
+      }
+      if (!isValidPostalCode(c.postalCode)) {
+        return jsonResponse({ error: "郵便番号は7桁の半角数字（例：150-0002）で正しく入力してください。", field: "customer.postalCode" }, 400);
+      }
+      const normalizedPostal = normalizePostalCode(c.postalCode);
+      if (!VALID_PREFECTURES.has(c.prefecture.trim())) {
+        return jsonResponse({ error: `都道府県名が正しくありません（${c.prefecture}）。47都道府県から選択してください。`, field: "customer.prefecture" }, 400);
+      }
+
+      // Strict delivery time & delivery date validation (accounts for 12/29-01/03 closure & Okinawa/island lead time)
+      const deliveryTime = (payload.delivery?.time || "指定なし（最短お届け）").trim();
+      if (!VALID_DELIVERY_TIMES.has(deliveryTime)) {
+        return jsonResponse({ error: "指定された配送時間帯は無効です。", field: "delivery.time" }, 400);
+      }
+      const deliveryDateRaw = (payload.delivery?.date || "").trim();
+      if (deliveryDateRaw) {
+        const dateCheck = validateDeliveryDate(deliveryDateRaw, c.prefecture.trim(), normalizedPostal);
+        if (!dateCheck.ok) {
+          return jsonResponse({ error: dateCheck.reason || "配送希望日が無効です。", field: "delivery.date" }, 400);
+        }
       }
 
       const resolvedItems: Array<{
@@ -1603,69 +2383,155 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         stockBefore: number;
       }> = [];
 
+      const aggregatedQtyByProduct = new Map<string, number>();
       let subtotal = 0;
+
       for (const item of payload.items) {
-        const qty = Math.floor(Number(item.quantity));
-        if (!item.productId || qty < 1 || qty > MAX_ITEM_QUANTITY) {
+        if (
+          !item.productId ||
+          typeof item.quantity !== "number" ||
+          !Number.isInteger(item.quantity) ||
+          item.quantity < 1 ||
+          item.quantity > MAX_ITEM_QUANTITY
+        ) {
           return jsonResponse(
-            { error: `購入数量は1商品につき1〜${MAX_ITEM_QUANTITY}個の範囲で指定してください。` },
+            { error: `購入数量は1商品につき1〜${MAX_ITEM_QUANTITY}個の整数で指定してください。`, field: "items.quantity" },
             400
           );
         }
+        const qty = item.quantity;
         const pRow = await env.DB.prepare(
-          "SELECT id, sku, name, price, stock, image_url FROM products WHERE id = ? OR slug = ?"
+          "SELECT id, sku, name, price, stock, image_url, variants_json FROM products WHERE LOWER(id) = ? OR LOWER(slug) = ? OR LOWER(sku) = ?"
         )
-          .bind(item.productId, item.productId)
-          .first<{ id: string; sku: string; name: string; price: number; stock: number; image_url: string }>();
+          .bind(item.productId.toLowerCase(), item.productId.toLowerCase(), item.productId.toLowerCase())
+          .first<{
+            id: string;
+            sku: string;
+            name: string;
+            price: number;
+            stock: number;
+            image_url: string;
+            variants_json: string;
+          }>();
         if (!pRow) {
-          return jsonResponse({ error: "存在しない商品が含まれています。" }, 400);
+          return jsonResponse({ error: `存在しない商品が含まれています（${item.productId}）。`, field: "items.productId" }, 400);
         }
-        if (pRow.stock < qty) {
+
+        // Enforce combined per-product quantity cap <= 5 even when split across multiple cart/order lines!
+        const nextTotalQty = (aggregatedQtyByProduct.get(pRow.id) || 0) + qty;
+        if (nextTotalQty > MAX_ITEM_QUANTITY) {
+          return jsonResponse(
+            { error: `「${pRow.name}」の合計購入数量が上限（1注文あたり最大${MAX_ITEM_QUANTITY}個）を超えています。`, field: "items.quantity" },
+            400
+          );
+        }
+        aggregatedQtyByProduct.set(pRow.id, nextTotalQty);
+
+        // Validate variantCode against the product's actual variants_json!
+        const variants = JSON.parse(pRow.variants_json || "[]") as Array<{
+          code: string;
+          label: string;
+          price?: number;
+          stock?: number;
+          image?: string;
+        }>;
+        let matchedVariant = variants[0] || { code: pRow.sku, label: "標準仕様", price: pRow.price };
+        const reqVariantCode = (item.variantCode || "").trim();
+        if (reqVariantCode) {
+          const foundVar = variants.find((v) => v.code.toLowerCase() === reqVariantCode.toLowerCase());
+          if (!foundVar) {
+            return jsonResponse(
+              {
+                error: `「${pRow.name}」に存在しないバリエーションコード（${reqVariantCode}）が指定されました。選択可能なコード：${variants.map((v) => v.code).join(", ")}`,
+                field: "items.variantCode",
+              },
+              400
+            );
+          }
+          matchedVariant = foundVar;
+        }
+
+        const effectiveStock = typeof matchedVariant.stock === "number" ? Math.min(pRow.stock, matchedVariant.stock) : pRow.stock;
+        if (effectiveStock < nextTotalQty) {
           return jsonResponse(
             {
               error:
-                pRow.stock === 0
-                  ? `「${pRow.name}」は現在在庫切れ（SOLD OUT）です。`
-                  : `「${pRow.name}」の在庫が不足しています（現在庫：${pRow.stock}点）。数量を見直してください。`,
+                effectiveStock === 0
+                  ? `「${pRow.name}（${matchedVariant.label}）」は現在在庫切れ（SOLD OUT）です。`
+                  : `「${pRow.name}（${matchedVariant.label}）」の在庫が不足しています（現在庫：${effectiveStock}点）。数量を見直してください。`,
             },
             409
           );
         }
-        const lineTotal = pRow.price * qty;
+
+        const unitPrice = typeof matchedVariant.price === "number" && matchedVariant.price > 0 ? matchedVariant.price : pRow.price;
+        const lineTotal = unitPrice * qty;
         subtotal += lineTotal;
         resolvedItems.push({
           productId: pRow.id,
           sku: pRow.sku,
           name: pRow.name,
-          variantCode: item.variantCode || pRow.sku,
-          variantLabel: item.variantLabel || "標準仕様",
-          unitPrice: pRow.price,
+          variantCode: matchedVariant.code,
+          variantLabel: matchedVariant.label,
+          unitPrice,
           quantity: qty,
           lineTotal,
-          imageUrl: pRow.image_url,
+          imageUrl: matchedVariant.image || pRow.image_url,
           stockBefore: pRow.stock,
         });
       }
 
-      const couponCheck = await evaluateCoupon(env, payload.couponCode, subtotal, user, c.email);
-      if (payload.couponCode && !couponCheck.valid) {
-        return jsonResponse({ error: couponCheck.message }, 400);
+      // Coupon validation (only when couponCode is provided)
+      let couponCodeApplied: string | null = null;
+      let discount = 0;
+      if (payload.couponCode && payload.couponCode.trim()) {
+        const couponCheck = await evaluateCoupon(env, payload.couponCode, subtotal, user, c.email);
+        if (!couponCheck.valid) {
+          return jsonResponse({ error: couponCheck.message, field: "couponCode" }, 400);
+        }
+        couponCodeApplied = couponCheck.code;
+        discount = couponCheck.discount;
       }
 
-      const discount = couponCheck.discount;
-      const isOkinawa = c.prefecture.includes("沖縄");
-      const shippingFee =
-        subtotal >= FREE_SHIPPING_THRESHOLD
-          ? 0
-          : isOkinawa
-            ? OKINAWA_SHIPPING_FEE
-            : STANDARD_SHIPPING_FEE;
+      // Points redemption validation (1pt = ¥1, minimum 100pt, requires logged-in user)
+      let pointsUsed = 0;
+      if (payload.pointsToUse !== undefined && payload.pointsToUse !== 0) {
+        if (!user) {
+          return jsonResponse({ error: "ポイントの利用にはGoogleアカウントでのログインが必要です。", field: "pointsToUse" }, 401);
+        }
+        if (typeof payload.pointsToUse !== "number" || !Number.isInteger(payload.pointsToUse) || payload.pointsToUse < 0) {
+          return jsonResponse({ error: "利用ポイントは0または100以上の整数で指定してください。", field: "pointsToUse" }, 400);
+        }
+        if (payload.pointsToUse > 0 && payload.pointsToUse < 100) {
+          return jsonResponse({ error: "ポイントは100pt以上（1pt単位）からご利用いただけます。", field: "pointsToUse" }, 400);
+        }
+        const currentPoints = await reconcileUserPoints(env, user);
+        const maxUsable = Math.min(currentPoints, Math.max(0, subtotal - discount));
+        if (payload.pointsToUse > maxUsable) {
+          return jsonResponse(
+            { error: `利用可能ポイント上限（${maxUsable.toLocaleString("ja-JP")}pt）を超えています。`, field: "pointsToUse" },
+            400
+          );
+        }
+        pointsUsed = payload.pointsToUse;
+      }
+
+      // Shipping calculated strictly on discounted product subtotal AND checks Okinawa + remote-island postal prefixes!
+      const discountedProductSubtotal = Math.max(0, subtotal - discount - pointsUsed);
+      const shippingCalc = calculateShippingFee(discountedProductSubtotal, c.prefecture.trim(), normalizedPostal);
+      const shippingFee = shippingCalc.fee;
       const giftFee = payload.delivery?.giftWrapping ? GIFT_WRAPPING_FEE : 0;
+      const giftStyle = payload.delivery?.giftWrapping
+        ? (payload.delivery?.giftStyle || "gift_box").trim().slice(0, 40)
+        : "standard";
+      const giftMessage = payload.delivery?.giftWrapping
+        ? (payload.delivery?.giftMessage || "").trim().slice(0, 200)
+        : "";
 
       const methodType = payload.payment?.method;
       let paymentFee = 0;
       let status = "paid";
-      let statusLabel = "注文受付済（決済承認済・出荷手配待ち）";
+      let statusLabel = "注文受付済（決済完了・出荷手配待ち）";
       let paymentStatus = "captured";
       let paymentDueAt: string | null = null;
       let paymentMethodLabel = "";
@@ -1678,55 +2544,90 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       let normalizedCardDigits = "";
       let normalizedCardName = "";
       let normalizedCardExp = "";
-      let normalizedCardCsc = "";
       let normalizedCardInstallments = "";
       let normalizedPaypayPhone = "";
       let normalizedKonbiniStore = "";
 
       const todayJst = getJstDateParts(0);
-      const dueJst = getJstDateParts(7);
-      const orderSuffix = randomDigits(4);
-      const orderNumber = `MF-${todayJst.compact}-${orderSuffix}`;
+      const dueJst = getBusinessSafeDueDateJst(7);
+      const schedule = getShippingScheduleJst(c.prefecture.trim(), normalizedPostal);
+      // High-entropy order number (>40 bits entropy + check character)
+      const orderNumber = generateHighEntropyCode("MF");
+      const orderShortRef = orderNumber.slice(-6);
 
       if (methodType === "credit_card") {
         const rawDigits = (payload.payment.cardNumber || "").replace(/[\s-]/g, "");
         const rawExp = (payload.payment.cardExp || "").trim();
         const rawCsc = (payload.payment.cardCsc || "").trim();
         const cardName = (payload.payment.cardName || "").trim();
+        const installments = (payload.payment.installments || "一括払い").trim();
 
-        if (!/^\d{14,16}$/.test(rawDigits)) {
+        const brandSpec = detectCardBrandSpec(rawDigits);
+        if (!/^\d{14,16}$/.test(rawDigits) || !brandSpec.expectedLengths.includes(rawDigits.length)) {
           return jsonResponse(
-            { error: "カード番号は14〜16桁の半角数字で入力してください（通常16桁・AMEXは15桁）。" },
+            {
+              error: `カード番号の桁数が正しくありません（VISA/Mastercard/JCBは16桁、AMEXは15桁、Diners Clubは14桁の半角数字）。`,
+              field: "payment.cardNumber",
+            },
             400
           );
         }
-        const expMatch = rawExp.match(/^(0[1-9]|1[0-2])\s*\/\s*(\d{2})$/);
-        if (!expMatch) {
-          return jsonResponse({ error: "有効期限は MM/YY 形式（例：08/29）で正しく入力してください。" }, 400);
+        if (!isValidLuhn(rawDigits)) {
+          return jsonResponse(
+            { error: "カード番号のチェックデジット（Luhn検証）に一致しません。入力番号をご確認ください。", field: "payment.cardNumber" },
+            400
+          );
         }
-        if (!/^\d{3}$/.test(rawCsc)) {
-          return jsonResponse({ error: "セキュリティコードは3桁の半角数字で入力してください。" }, 400);
+        const expCheck = validateCardExpiry(rawExp);
+        if (!expCheck.ok || !expCheck.normalized) {
+          return jsonResponse({ error: expCheck.reason || "有効期限が正しくありません。", field: "payment.cardExp" }, 400);
         }
-        if (!cardName) {
-          return jsonResponse({ error: "カード名義人を入力してください。" }, 400);
+        const cscRe = brandSpec.cscLength === 4 ? /^\d{4}$/ : /^\d{3}$/;
+        if (!cscRe.test(rawCsc)) {
+          return jsonResponse(
+            {
+              error:
+                brandSpec.cscLength === 4
+                  ? "American Expressのセキュリティコード（CID）は4桁の半角数字で入力してください。"
+                  : "セキュリティコード（CVV/CVC）は3桁の半角数字で入力してください。",
+              field: "payment.cardCsc",
+            },
+            400
+          );
+        }
+        if (!isValidCardholderName(cardName)) {
+          return jsonResponse(
+            { error: "カード名義人は半角英字（例：TARO YAMADA）またはカタカナで入力してください（ひらがな・絵文字不可）。", field: "payment.cardName" },
+            400
+          );
+        }
+        if (!VALID_INSTALLMENTS.has(installments)) {
+          return jsonResponse(
+            { error: `お支払い回数が無効です（選択可能：${Array.from(VALID_INSTALLMENTS).join("・")}）。`, field: "payment.installments" },
+            400
+          );
+        }
+        const tentativeCardTotal = Math.max(0, discountedProductSubtotal + shippingFee + giftFee);
+        if (installments !== "一括払い" && installments !== "2回払い" && tentativeCardTotal < 3000) {
+          return jsonResponse(
+            { error: "3回以上の分割払い・リボ払いはお支払い合計 税込3,000円以上のご注文からご利用いただけます。", field: "payment.installments" },
+            400
+          );
         }
 
         normalizedCardDigits = rawDigits;
         normalizedCardName = cardName;
-        normalizedCardExp = `${expMatch[1]}/${expMatch[2]}`;
-        normalizedCardCsc = rawCsc;
-        normalizedCardInstallments = payload.payment.installments || "一括払い";
+        normalizedCardExp = expCheck.normalized;
+        normalizedCardInstallments = installments;
 
-        const brand = detectCardBrand(rawDigits);
+        const brand = brandSpec.brand;
         const last4 = rawDigits.slice(-4);
         let authCode = `AUTH-${randomAlnum(6)}`;
         let gatewayProvider = "monofield_card_gateway";
 
-        // Optional live Stripe PaymentIntent when STRIPE_SECRET_KEY & stripePaymentMethodId are supplied
         if (env.STRIPE_SECRET_KEY && payload.payment.stripePaymentMethodId) {
-          const tentativeTotal = Math.max(0, subtotal - discount + shippingFee + giftFee);
           const form = new URLSearchParams({
-            amount: String(tentativeTotal),
+            amount: String(tentativeCardTotal),
             currency: "jpy",
             confirm: "true",
             payment_method: payload.payment.stripePaymentMethodId,
@@ -1760,7 +2661,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
 
         paymentMethodLabel = `クレジットカード（${brand}）`;
         status = "paid";
-        statusLabel = "注文受付済（決済承認済・出荷手配待ち）";
+        statusLabel = "注文受付済（決済完了・出荷手配待ち）";
         paymentStatus = "captured";
         txnType = "capture";
         txnGateway = gatewayProvider;
@@ -1778,23 +2679,26 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         };
       } else if (methodType === "paypay") {
         normalizedPaypayPhone = (payload.payment.paypayPhone || "").trim();
+        if (!normalizedPaypayPhone || !isValidJapaneseMobilePhone(normalizedPaypayPhone)) {
+          return jsonResponse(
+            { error: "PayPay決済にはご登録の日本国内携帯電話番号（070/080/090から始まる11桁）の入力が必須です。", field: "payment.paypayPhone" },
+            400
+          );
+        }
         const ppTxn = `PP-${todayJst.compact}-${randomDigits(6)}`;
         paymentMethodLabel = "PayPay（オンライン決済）";
         status = "paid";
-        statusLabel = "注文受付済（PayPay決済完了・出荷手配待ち）";
+        statusLabel = "注文受付済（決済完了・出荷手配待ち）";
         paymentStatus = "captured";
         txnType = "capture";
         txnGateway = "paypay";
-        txnMaskedAccount = normalizedPaypayPhone
-          ? `PayPay 末尾${normalizedPaypayPhone.replace(/\D/g, "").slice(-4)}`
-          : "PayPayオンライン決済";
+        txnMaskedAccount = `PayPay 末尾${normalizedPaypayPhone.replace(/\D/g, "").slice(-4)}`;
         txnAuthCode = ppTxn;
         paymentDetail = {
           provider: "PayPay",
           transactionId: ppTxn,
-          accountHint: normalizedPaypayPhone
-            ? `登録番号末尾 ${normalizedPaypayPhone.replace(/\D/g, "").slice(-4) || "連携済"}`
-            : "PayPay残高 / クレジット決済",
+          accountHint: `登録携帯末尾 ${normalizedPaypayPhone.replace(/\D/g, "").slice(-4)}`,
+          paymentWindowMinutes: 15,
           paidAt: todayJst.isoTimestamp,
         };
       } else if (methodType === "bank_transfer") {
@@ -1802,19 +2706,27 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         status = "awaiting_bank_transfer";
         statusLabel = "注文受付済（銀行振込 ご入金待ち）";
         paymentStatus = "pending";
-        paymentDueAt = dueJst.isoDate;
+        paymentDueAt = `${dueJst.isoDate}T15:00:00+09:00`;
         txnType = "pending";
         txnGateway = "bank_transfer";
-        txnMaskedAccount = `${BANK_TRANSFER_INFO.bankName} ${BANK_TRANSFER_INFO.branchName}`;
+        txnMaskedAccount = `${BANK_TRANSFER_INFO.bankName} ${BANK_TRANSFER_INFO.branchName}（店番${BANK_TRANSFER_INFO.branchCode}）`;
         paymentDetail = {
           ...BANK_TRANSFER_INFO,
-          transferReference: `${orderSuffix} ${c.kana.trim() || c.name.trim()}`,
+          transferReference: `${orderShortRef} ${(c.kana || "").trim() || c.name.trim()}`,
           dueDate: dueJst.isoDate,
+          dueTime: "15:00",
         };
       } else if (methodType === "konbini") {
-        const store = payload.payment.konbiniStore || "";
-        if (!VALID_KONBINI_STORES.includes(store as (typeof VALID_KONBINI_STORES)[number])) {
-          return jsonResponse({ error: "お支払い先のコンビニエンスストアを選択してください。" }, 400);
+        const store = (payload.payment.konbiniStore || "").trim();
+        if (!VALID_KONBINI_STORES.has(store)) {
+          return jsonResponse({ error: "お支払い先のコンビニエンスストアを正しく選択してください。", field: "payment.konbiniStore" }, 400);
+        }
+        const tentativeKonbiniTotal = Math.max(0, discountedProductSubtotal + shippingFee + giftFee + KONBINI_FEE);
+        if (tentativeKonbiniTotal > 300000) {
+          return jsonResponse(
+            { error: "コンビニ支払いはお支払い合計 税込300,000円以下でご利用いただけます。別のお支払い方法をご選択ください。", field: "payment.method" },
+            400
+          );
         }
         normalizedKonbiniStore = store;
         paymentFee = KONBINI_FEE;
@@ -1822,7 +2734,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         status = "awaiting_konbini";
         statusLabel = `注文受付済（${store} お支払い待ち）`;
         paymentStatus = "pending";
-        paymentDueAt = dueJst.isoDate;
+        paymentDueAt = `${dueJst.isoDate}T23:59:59+09:00`;
         txnType = "pending";
         txnGateway = "konbini";
         txnMaskedAccount = store;
@@ -1833,26 +2745,38 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           paymentCode: payCode,
           confirmationNumber: randomDigits(6),
           dueDate: dueJst.isoDate,
+          dueTime: "23:59",
           fee: KONBINI_FEE,
+          maxAmount: 300000,
         };
       } else {
-        return jsonResponse({ error: "お支払い方法を選択してください。" }, 400);
+        return jsonResponse({ error: "お支払い方法を正しく選択してください。", field: "payment.method" }, 400);
       }
 
-      const total = Math.max(0, subtotal - discount + shippingFee + giftFee + paymentFee);
-      const taxIncluded = Math.floor((total * 10) / 110);
-      const pointsEarned = calculatePoints(subtotal - discount);
+      // Apply rate limit AFTER input validation so invalid input tests never burn the order quota!
+      const rl = await checkRateLimit(env.DB, `order:${ip}`, 25, 60);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "ご注文の連続送信が制限されました。1分ほど時間をおいて再度お試しください。", retryAfterSec: rl.retryAfterSec },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
 
-      // ATOMIC CONDITIONAL STOCK DEDUCTION (rollback on concurrent stockout -> HTTP 409)
+      const total = Math.max(0, discountedProductSubtotal + shippingFee + giftFee + paymentFee);
+      const taxIncluded = Math.floor((total * 10) / 110);
+      const pointsEarned = calculatePoints(discountedProductSubtotal);
+
+      // ATOMIC CONDITIONAL STOCK DEDUCTION (deduct aggregated qty per product; rollback on stockout -> HTTP 409)
       const deducted: Array<{ productId: string; sku: string; name: string; quantity: number; beforeStock: number }> = [];
-      for (const item of resolvedItems) {
+      for (const [prodId, totalQty] of aggregatedQtyByProduct.entries()) {
+        const sample = resolvedItems.find((r) => r.productId === prodId)!;
         const upd = await env.DB.prepare(
           "UPDATE products SET stock = stock - ?, sales_count = sales_count + ? WHERE id = ? AND stock >= ?"
         )
-          .bind(item.quantity, item.quantity, item.productId, item.quantity)
+          .bind(totalQty, totalQty, prodId, totalQty)
           .run();
         if (!upd.meta || Number(upd.meta.changes || 0) === 0) {
-          // Roll back already-deducted items in this order
           for (const prevItem of deducted) {
             await env.DB.prepare(
               "UPDATE products SET stock = stock + ?, sales_count = MAX(0, sales_count - ?) WHERE id = ?"
@@ -1861,20 +2785,19 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
               .run();
           }
           return jsonResponse(
-            { error: `「${item.name}」の在庫確保に失敗しました（他のお客様のご注文と重なった可能性があります）。在庫数をご確認のうえ再度お試しください。` },
+            { error: `「${sample.name}」の在庫確保に失敗しました（他のお客様のご注文と重なった可能性があります）。在庫数をご確認のうえ再度お試しください。` },
             409
           );
         }
         deducted.push({
-          productId: item.productId,
-          sku: item.sku,
-          name: item.name,
-          quantity: item.quantity,
-          beforeStock: item.stockBefore,
+          productId: prodId,
+          sku: sample.sku,
+          name: sample.name,
+          quantity: totalQty,
+          beforeStock: sample.stockBefore,
         });
       }
 
-      // Log every atomic stock deduction in WMS inventory_movements
       for (const d of deducted) {
         await env.DB.prepare(`
           INSERT INTO inventory_movements (product_id, sku, product_name, movement_type, delta, before_stock, after_stock, reference_id, actor, note, created_at)
@@ -1902,18 +2825,20 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           order_number, idempotency_key, status, status_label, payment_status, payment_due_at,
           customer_name, customer_kana, customer_email, customer_phone,
           postal_code, prefecture, address_line1, address_line2,
-          delivery_date, delivery_time, gift_wrapping,
+          delivery_date, delivery_time, gift_wrapping, gift_style, gift_message,
           payment_method, payment_method_label, payment_detail_json,
-          coupon_code, subtotal, discount, shipping_fee, gift_fee, payment_fee, tax_included, total,
-          items_json, created_at, updated_at, user_id, points_earned
+          coupon_code, subtotal, discount, points_used, shipping_fee, gift_fee, payment_fee, tax_included, total,
+          items_json, created_at, updated_at, user_id, points_earned,
+          estimated_ship_date, estimated_delivery_range, cancel_deadline
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
           ?, ?, ?,
-          ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?
         )
       `)
         .bind(
@@ -1927,19 +2852,22 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           (c.kana || "").trim(),
           c.email.trim().toLowerCase(),
           c.phone.trim(),
-          c.postalCode.trim(),
+          normalizedPostal,
           c.prefecture.trim(),
           c.addressLine1.trim(),
           (c.addressLine2 || "").trim() || null,
-          payload.delivery?.date || null,
-          payload.delivery?.time || "指定なし（最短お届け）",
+          deliveryDateRaw || null,
+          deliveryTime,
           payload.delivery?.giftWrapping ? 1 : 0,
+          giftStyle,
+          giftMessage,
           methodType,
           paymentMethodLabel,
           JSON.stringify(paymentDetail),
-          couponCheck.code,
+          couponCodeApplied,
           subtotal,
           discount,
+          pointsUsed,
           shippingFee,
           giftFee,
           paymentFee,
@@ -1949,11 +2877,35 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           todayJst.isoTimestamp,
           todayJst.isoTimestamp,
           user?.id || null,
-          pointsEarned
+          pointsEarned,
+          schedule.shipIso,
+          schedule.deliveryRangeLabel,
+          schedule.cancelDeadlineIso
         )
         .run();
 
-      // Record payment transaction ledger entry
+      // Permanently record FIRST150 redemption by canonical email (prevents +alias & cancel-reuse abuse)
+      if (couponCodeApplied === "FIRST150") {
+        const canonEmail = canonicalizeEmail(c.email);
+        await env.DB.prepare(
+          "INSERT OR IGNORE INTO coupon_redemptions (coupon_code, canonical_email, order_number, status, created_at) VALUES ('FIRST150', ?, ?, 'redeemed', ?)"
+        )
+          .bind(canonEmail, orderNumber, todayJst.isoTimestamp)
+          .run()
+          .catch(() => {});
+        if (user) {
+          const userCanon = canonicalizeEmail(user.email);
+          if (userCanon !== canonEmail) {
+            await env.DB.prepare(
+              "INSERT OR IGNORE INTO coupon_redemptions (coupon_code, canonical_email, order_number, status, created_at) VALUES ('FIRST150', ?, ?, 'redeemed', ?)"
+            )
+              .bind(userCanon, orderNumber, todayJst.isoTimestamp)
+              .run()
+              .catch(() => {});
+          }
+        }
+      }
+
       const txnId = `TXN-${todayJst.compact}-${randomDigits(6)}`;
       await env.DB.prepare(`
         INSERT INTO payment_transactions (transaction_id, order_number, txn_type, gateway, amount, currency, status, masked_account, auth_code, note, created_at)
@@ -1968,18 +2920,28 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           txnType === "capture" ? "succeeded" : "pending",
           txnMaskedAccount,
           txnAuthCode,
-          txnType === "capture" ? "ご注文時決済確定" : "前払い入金待ち（7日以内期限）",
+          txnType === "capture" ? "ご注文時決済確定" : `前払い入金待ち（期限：${dueJst.isoDate}）`,
           todayJst.isoTimestamp
         )
         .run();
 
-      // Update logged-in Google user's points, ALWAYS mark first_coupon_used = 1 on ANY order, AND auto-save shipping & payment info!
       if (user) {
-        await env.DB.prepare("UPDATE users SET points = points + ?, first_coupon_used = 1 WHERE id = ?")
-          .bind(pointsEarned, user.id)
-          .run();
-
-        if (pointsEarned > 0) {
+        // Deduct redeemed points immediately
+        if (pointsUsed > 0) {
+          await env.DB.prepare("UPDATE users SET points = MAX(0, points - ?) WHERE id = ?")
+            .bind(pointsUsed, user.id)
+            .run();
+          await env.DB.prepare(
+            "INSERT INTO point_transactions (user_id, order_number, points_delta, reason, created_at) VALUES (?, ?, ?, ?, ?)"
+          )
+            .bind(user.id, orderNumber, -pointsUsed, "ご注文お支払いへのポイント利用（1pt=1円）", todayJst.isoTimestamp)
+            .run();
+        }
+        // Only credit earned points to spendable balance when payment is captured (unpaid bank/konbini stay pending!)
+        if (paymentStatus === "captured" && pointsEarned > 0) {
+          await env.DB.prepare("UPDATE users SET points = points + ?, first_coupon_used = 1 WHERE id = ?")
+            .bind(pointsEarned, user.id)
+            .run();
           await env.DB.prepare(
             "INSERT INTO point_transactions (user_id, order_number, points_delta, reason, created_at) VALUES (?, ?, ?, ?, ?)"
           )
@@ -1987,65 +2949,70 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
               user.id,
               orderNumber,
               pointsEarned,
-              "ご注文購入ポイント付与（50円につき1pt）",
+              "ご注文購入ポイント確定付与（割引後商品代金50円につき1pt）",
+              todayJst.isoTimestamp
+            )
+            .run();
+        } else {
+          await env.DB.prepare("UPDATE users SET first_coupon_used = 1 WHERE id = ?").bind(user.id).run();
+        }
+
+        // STRICT OPT-IN: only persist checkout profile when user explicitly consented (saveProfile === true),
+        // and NEVER store CVV/CVC or raw full PAN (only masked last-4 + expiry)!
+        if (payload.saveProfile === true) {
+          const prevSaved = await env.DB.prepare("SELECT * FROM user_saved_checkout WHERE user_id = ?")
+            .bind(user.id)
+            .first<SavedCheckoutRow>();
+          const safeCardMasked = normalizedCardDigits ? `•••• •••• •••• ${normalizedCardDigits.slice(-4)}` : prevSaved?.card_number || "";
+          await env.DB.prepare(`
+            INSERT INTO user_saved_checkout (
+              user_id, customer_name, customer_kana, customer_email, customer_phone,
+              postal_code, prefecture, address_line1, address_line2, delivery_time,
+              payment_method, card_number, card_name, card_exp, card_csc, card_installments,
+              paypay_phone, konbini_store, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+              customer_name = excluded.customer_name,
+              customer_kana = excluded.customer_kana,
+              customer_email = excluded.customer_email,
+              customer_phone = excluded.customer_phone,
+              postal_code = excluded.postal_code,
+              prefecture = excluded.prefecture,
+              address_line1 = excluded.address_line1,
+              address_line2 = excluded.address_line2,
+              delivery_time = excluded.delivery_time,
+              payment_method = excluded.payment_method,
+              card_number = excluded.card_number,
+              card_name = excluded.card_name,
+              card_exp = excluded.card_exp,
+              card_csc = '',
+              card_installments = excluded.card_installments,
+              paypay_phone = excluded.paypay_phone,
+              konbini_store = excluded.konbini_store,
+              updated_at = excluded.updated_at
+          `)
+            .bind(
+              user.id,
+              c.name.trim(),
+              (c.kana || "").trim(),
+              c.email.trim().toLowerCase(),
+              c.phone.trim(),
+              normalizedPostal,
+              c.prefecture.trim(),
+              c.addressLine1.trim(),
+              (c.addressLine2 || "").trim(),
+              deliveryTime,
+              methodType,
+              safeCardMasked,
+              normalizedCardName || prevSaved?.card_name || "",
+              normalizedCardExp || prevSaved?.card_exp || "",
+              normalizedCardInstallments || prevSaved?.card_installments || "一括払い",
+              normalizedPaypayPhone || prevSaved?.paypay_phone || "",
+              normalizedKonbiniStore || prevSaved?.konbini_store || "",
               todayJst.isoTimestamp
             )
             .run();
         }
-
-        const prevSaved = await env.DB.prepare("SELECT * FROM user_saved_checkout WHERE user_id = ?")
-          .bind(user.id)
-          .first<SavedCheckoutRow>();
-
-        await env.DB.prepare(`
-          INSERT INTO user_saved_checkout (
-            user_id, customer_name, customer_kana, customer_email, customer_phone,
-            postal_code, prefecture, address_line1, address_line2, delivery_time,
-            payment_method, card_number, card_name, card_exp, card_csc, card_installments,
-            paypay_phone, konbini_store, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(user_id) DO UPDATE SET
-            customer_name = excluded.customer_name,
-            customer_kana = excluded.customer_kana,
-            customer_email = excluded.customer_email,
-            customer_phone = excluded.customer_phone,
-            postal_code = excluded.postal_code,
-            prefecture = excluded.prefecture,
-            address_line1 = excluded.address_line1,
-            address_line2 = excluded.address_line2,
-            delivery_time = excluded.delivery_time,
-            payment_method = excluded.payment_method,
-            card_number = excluded.card_number,
-            card_name = excluded.card_name,
-            card_exp = excluded.card_exp,
-            card_csc = excluded.card_csc,
-            card_installments = excluded.card_installments,
-            paypay_phone = excluded.paypay_phone,
-            konbini_store = excluded.konbini_store,
-            updated_at = excluded.updated_at
-        `)
-          .bind(
-            user.id,
-            c.name.trim(),
-            (c.kana || "").trim(),
-            c.email.trim().toLowerCase(),
-            c.phone.trim(),
-            c.postalCode.trim(),
-            c.prefecture.trim(),
-            c.addressLine1.trim(),
-            (c.addressLine2 || "").trim(),
-            payload.delivery?.time || "指定なし（最短お届け）",
-            methodType,
-            normalizedCardDigits || prevSaved?.card_number || "",
-            normalizedCardName || prevSaved?.card_name || "",
-            normalizedCardExp || prevSaved?.card_exp || "",
-            normalizedCardCsc || prevSaved?.card_csc || "",
-            normalizedCardInstallments || prevSaved?.card_installments || "一括払い",
-            normalizedPaypayPhone || prevSaved?.paypay_phone || "",
-            normalizedKonbiniStore || prevSaved?.konbini_store || "セブン-イレブン",
-            todayJst.isoTimestamp
-          )
-          .run();
       }
 
       await writeAuditLog(env.DB, {
@@ -2055,7 +3022,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         resourceType: "order",
         resourceId: orderNumber,
         ipAddress: ip,
-        detail: { total, paymentMethod: methodType, itemCount: resolvedItems.length, txnId },
+        detail: { total, pointsUsed, shippingFee, isRemoteIsland: shippingCalc.isRemoteIsland, paymentMethod: methodType, itemCount: resolvedItems.length, txnId },
       });
 
       const saved = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
@@ -2065,7 +3032,6 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const formattedOrder = saved ? formatOrder(saved) : null;
       let dispatchedEmails: StoredOrderEmail[] = [];
       if (formattedOrder) {
-        // Dispatch TWO official Mono FIELD emails strictly to the checkout-registered customer email
         dispatchedEmails = await dispatchOrderOfficialEmails(
           env,
           {
@@ -2080,6 +3046,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
             couponCode: formattedOrder.couponCode,
             subtotal: formattedOrder.subtotal,
             discount: formattedOrder.discount,
+            pointsUsed: formattedOrder.pointsUsed,
             shippingFee: formattedOrder.shippingFee,
             giftFee: formattedOrder.giftFee,
             paymentFee: formattedOrder.paymentFee,
@@ -2103,48 +3070,120 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     // 5. ORDER LOOKUP, CUSTOMER SELF-CANCEL & RMA RETURN/WARRANTY PORTAL
     // =========================================================================
     if (method === "GET" && path === "/api/orders/lookup") {
+      const rl = await checkRateLimit(env.DB, `order_lookup:${ip}`, 25, 60);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: "注文照会の試行回数が上限に達しました。1分ほど時間をおいて再度お試しください。" },
+          429,
+          { "Retry-After": String(rl.retryAfterSec) }
+        );
+      }
+
+      const user = await getSessionUser(request, env);
       const orderNumber = (url.searchParams.get("orderNumber") || "").trim().toUpperCase();
+      const rmaNumber = (url.searchParams.get("rmaNumber") || "").trim().toUpperCase();
       const email = (url.searchParams.get("email") || "").trim().toLowerCase();
+      const limitParam = Math.max(1, Math.min(20, Number(url.searchParams.get("limit") || 10)));
+      const offsetParam = Math.max(0, Number(url.searchParams.get("offset") || 0));
 
-      if (!orderNumber && !email) {
-        return jsonResponse({ error: "ご注文番号またはメールアドレスを入力してください。" }, 400);
-      }
-
-      if (orderNumber) {
-        const row = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
-          .bind(orderNumber)
-          .first<OrderRow>();
-        if (!row) return jsonResponse({ error: "該当するご注文が見つかりませんでした。" }, 404);
-        if (email && row.customer_email.toLowerCase() !== email) {
-          return jsonResponse({ error: "ご注文番号とメールアドレスが一致しませんでした。" }, 404);
+      // RMA lookup by rmaNumber (+ auth or matching email)
+      if (rmaNumber) {
+        if (!isValidRmaNumberFormat(rmaNumber)) {
+          return jsonResponse({ error: "返品受付番号（RMA）の形式が正しくありません。" }, 400);
         }
-        const enriched = await enrichOrders(env.DB, [row]);
-        return jsonResponse({ orders: enriched });
+        if (!user && !email) {
+          return jsonResponse({ error: "個人情報保護のため、返品受付番号とご注文時のメールアドレスの両方を入力してください。" }, 400);
+        }
+        const rmaRow = await env.DB.prepare("SELECT order_number, customer_email FROM return_requests WHERE rma_number = ?")
+          .bind(rmaNumber)
+          .first<{ order_number: string; customer_email: string }>();
+        if (!rmaRow) return jsonResponse({ error: "該当する返品・交換申請が見つかりませんでした。" }, 404);
+        const isAuthed = Boolean(user && rmaRow.customer_email.toLowerCase() === user.email.toLowerCase());
+        const emailOk = Boolean(email && rmaRow.customer_email.toLowerCase() === email);
+        if (!isAuthed && !emailOk) {
+          return jsonResponse({ error: "返品受付番号とメールアドレスが一致しませんでした。" }, 404);
+        }
+        const ordRow = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
+          .bind(rmaRow.order_number)
+          .first<OrderRow>();
+        if (!ordRow) return jsonResponse({ error: "関連するご注文が見つかりませんでした。" }, 404);
+        const enriched = await enrichOrders(env.DB, [ordRow]);
+        return jsonResponse({ orders: enriched, total: 1, offset: 0, limit: 1 });
       }
 
-      const rows = await env.DB.prepare(
-        "SELECT * FROM orders WHERE LOWER(customer_email) = ? ORDER BY created_at DESC LIMIT 20"
-      )
-        .bind(email)
-        .all<OrderRow>();
-      if (!rows.results || rows.results.length === 0) {
-        return jsonResponse({ error: "このメールアドレスに紐づくご注文履歴が見つかりませんでした。" }, 404);
+      // Authenticated user can look up their own orders (with pagination)
+      if (user && !orderNumber) {
+        const userEmail = user.email.toLowerCase();
+        if (email && email !== userEmail) {
+          return jsonResponse({ error: "他のアカウントのメールアドレスでの照会は許可されていません。" }, 403);
+        }
+        const totalRow = await env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM orders WHERE user_id = ? OR LOWER(customer_email) = ?"
+        )
+          .bind(user.id, userEmail)
+          .first<{ cnt: number }>();
+        const rows = await env.DB.prepare(
+          "SELECT * FROM orders WHERE user_id = ? OR LOWER(customer_email) = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        )
+          .bind(user.id, userEmail, limitParam, offsetParam)
+          .all<OrderRow>();
+        const enriched = await enrichOrders(env.DB, rows.results || []);
+        return jsonResponse({
+          orders: enriched,
+          total: Number(totalRow?.cnt ?? enriched.length),
+          offset: offsetParam,
+          limit: limitParam,
+        });
       }
-      const enriched = await enrichOrders(env.DB, rows.results);
-      return jsonResponse({ orders: enriched });
+
+      // Unauthenticated lookup REQUIRES BOTH orderNumber AND email (2-factor PII protection)
+      if (!orderNumber || (!user && !email)) {
+        return jsonResponse(
+          { error: "個人情報保護のため、ご注文番号とご注文時のメールアドレスの両方を入力してください。" },
+          400
+        );
+      }
+      if (!isValidOrderNumberFormat(orderNumber)) {
+        return jsonResponse({ error: "ご注文番号の形式が正しくありません（例：MF-20261226-XXXXXXXX）。" }, 400);
+      }
+      if (email && !isValidEmail(email)) {
+        return jsonResponse({ error: "メールアドレスの形式が正しくありません。" }, 400);
+      }
+
+      const row = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
+        .bind(orderNumber)
+        .first<OrderRow>();
+      if (!row) {
+        return jsonResponse({ error: "ご注文番号またはメールアドレスが一致しませんでした。" }, 404);
+      }
+
+      const isAuthedOwner =
+        Boolean(user) &&
+        (row.user_id === user!.id || row.customer_email.toLowerCase() === user!.email.toLowerCase());
+      const matchesEmail = Boolean(email) && row.customer_email.toLowerCase() === email;
+
+      if (!isAuthedOwner && !matchesEmail) {
+        return jsonResponse({ error: "ご注文番号またはメールアドレスが一致しませんでした。" }, 404);
+      }
+
+      const enriched = await enrichOrders(env.DB, [row]);
+      return jsonResponse({ orders: enriched, total: 1, offset: 0, limit: 1 });
     }
 
     const orderCancelMatch = path.match(/^\/api\/orders\/([A-Z0-9-]+)\/cancel$/i);
     if (method === "POST" && orderCancelMatch) {
       const orderNumber = orderCancelMatch[1].toUpperCase();
+      if (!isValidOrderNumberFormat(orderNumber)) {
+        return jsonResponse({ error: "ご注文番号の形式が正しくありません。" }, 400);
+      }
       const order = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
         .bind(orderNumber)
         .first<OrderRow>();
       if (!order) return jsonResponse({ error: "該当するご注文が見つかりません。" }, 404);
 
       const user = await getSessionUser(request, env);
-      const body = (await request.json().catch(() => ({}))) as { email?: string; reason?: string };
-      const reqEmail = (body.email || "").trim().toLowerCase();
+      const body = (await request.json().catch(() => ({}))) as { email?: string; reason?: unknown };
+      const reqEmail = (typeof body.email === "string" ? body.email : "").trim().toLowerCase();
       const isOwner =
         (user && (order.user_id === user.id || order.customer_email.toLowerCase() === user.email.toLowerCase())) ||
         (reqEmail && order.customer_email.toLowerCase() === reqEmail);
@@ -2152,6 +3191,18 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (!isOwner) {
         return jsonResponse({ error: "ご本人確認のため、ご注文時のメールアドレスを入力またはログインしてください。" }, 403);
       }
+
+      if (body.reason !== undefined && typeof body.reason !== "string") {
+        return jsonResponse({ error: "キャンセル理由は文字列で入力してください。" }, 400);
+      }
+      const rawReason = typeof body.reason === "string" ? body.reason.trim() : "";
+      if (body.reason !== undefined && rawReason.length === 0) {
+        return jsonResponse({ error: "キャンセル理由をご入力・ご選択ください。" }, 400);
+      }
+      if (rawReason.length > 500) {
+        return jsonResponse({ error: "キャンセル理由は500文字以内でご入力ください。" }, 400);
+      }
+      const reason = rawReason || "お客様ご自身による発送前キャンセル";
 
       const cancellableStatuses = ["awaiting_payment", "awaiting_bank_transfer", "awaiting_konbini", "paid"];
       if (!cancellableStatuses.includes(order.status)) {
@@ -2166,8 +3217,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         );
       }
 
-      const reason = (body.reason || "お客様ご自身による発送前キャンセル").trim().slice(0, 200);
-      await executeOrderCancellation(
+      const cancelResult = await executeOrderCancellation(
         env,
         order,
         reason,
@@ -2180,12 +3230,23 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .bind(orderNumber)
         .first<OrderRow>();
       const [enriched] = updated ? await enrichOrders(env.DB, [updated]) : [];
-      return jsonResponse({ ok: true, order: enriched, message: "ご注文をキャンセルし、在庫戻入・返金手続きおよび公式メール送信を完了しました。" });
+      return jsonResponse({
+        ok: true,
+        order: enriched,
+        refundedAmount: cancelResult.refundedAmount,
+        message:
+          cancelResult.refundedAmount > 0
+            ? "ご注文をキャンセルし、在庫戻入・返金手続きおよび公式メール送信を完了しました。"
+            : "ご入金前のご注文をキャンセルし、在庫戻入およびキャンセル完了メール送信を行いました（ご請求はありません）。",
+      });
     }
 
     const orderReturnMatch = path.match(/^\/api\/orders\/([A-Z0-9-]+)\/returns$/i);
     if (method === "POST" && orderReturnMatch) {
       const orderNumber = orderReturnMatch[1].toUpperCase();
+      if (!isValidOrderNumberFormat(orderNumber)) {
+        return jsonResponse({ error: "ご注文番号の形式が正しくありません。" }, 400);
+      }
       const order = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
         .bind(orderNumber)
         .first<OrderRow>();
@@ -2194,11 +3255,12 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       const user = await getSessionUser(request, env);
       const body = (await request.json()) as {
         email?: string;
-        requestType?: "defect_exchange" | "defect_refund" | "customer_return" | "warranty_1yr";
+        requestType?: string;
         reasonCategory?: string;
-        reasonDetail?: string;
+        reasonDetail?: unknown;
+        items?: Array<{ productId?: string; quantity?: number }>;
       };
-      const reqEmail = (body.email || "").trim().toLowerCase();
+      const reqEmail = (typeof body.email === "string" ? body.email : "").trim().toLowerCase();
       const isOwner =
         (user && (order.user_id === user.id || order.customer_email.toLowerCase() === user.email.toLowerCase())) ||
         (reqEmail && order.customer_email.toLowerCase() === reqEmail);
@@ -2209,28 +3271,136 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (order.status === "cancelled" || order.status.startsWith("awaiting_")) {
         return jsonResponse({ error: "キャンセル済み、またはご入金前のご注文は返品・保証申請の対象外です。" }, 400);
       }
-
-      const requestType = body.requestType || "defect_exchange";
-      if (!RMA_TYPE_LABELS[requestType]) {
-        return jsonResponse({ error: "申請区分を正しく選択してください。" }, 400);
+      // Must be shipped or delivered before RMA return/exchange/warranty can be filed!
+      if (!["shipped", "delivered"].includes(order.status)) {
+        return jsonResponse(
+          {
+            error:
+              order.status === "return_requested"
+                ? "このご注文にはすでに返品・交換・保証申請（RMA）が受付済みです。"
+                : "出荷完了・お届け前のご注文は返品申請できません。発送前キャンセル手続きをご利用ください。",
+          },
+          400
+        );
       }
-      const reasonDetail = (body.reasonDetail || "").trim().slice(0, 1500);
-      if (reasonDetail.length < 5) {
+
+      // Check duplicate active RMA
+      const existingRma = await env.DB.prepare(
+        "SELECT rma_number FROM return_requests WHERE order_number = ? AND status != 'rejected'"
+      )
+        .bind(orderNumber)
+        .first<{ rma_number: string }>();
+      if (existingRma) {
+        return jsonResponse(
+          { error: `このご注文にはすでに申請済みの返品受付番号（${existingRma.rma_number}）が存在します。重複申請はできません。` },
+          409
+        );
+      }
+
+      // requestType is REQUIRED — never silently default to defect_exchange!
+      const requestType = typeof body.requestType === "string" ? body.requestType.trim() : "";
+      if (!requestType || !RMA_TYPE_LABELS[requestType]) {
+        return jsonResponse(
+          {
+            error:
+              "申請区分（requestType）を明示指定してください（defect_exchange / defect_refund / customer_return / warranty_1yr）。",
+          },
+          400
+        );
+      }
+      const rawReasonDetail = typeof body.reasonDetail === "string" ? body.reasonDetail.trim() : "";
+      if (rawReasonDetail.length < 5) {
         return jsonResponse({ error: "状況・理由の詳細を5文字以上でご入力ください。" }, 400);
+      }
+      if (rawReasonDetail.length > 1000) {
+        return jsonResponse({ error: "状況・理由の詳細は1,000文字以内でご入力ください。" }, 400);
+      }
+
+      const orderedItems = JSON.parse(order.items_json || "[]") as Array<{
+        productId: string;
+        sku: string;
+        name: string;
+        variantCode: string;
+        variantLabel: string;
+        unitPrice: number;
+        quantity: number;
+        lineTotal: number;
+      }>;
+
+      // Validate requested items (if provided) or evaluate full order items
+      let targetItems = orderedItems;
+      if (body.items !== undefined) {
+        if (!Array.isArray(body.items) || body.items.length === 0) {
+          return jsonResponse({ error: "返品対象商品（items）は1件以上指定してください。" }, 400);
+        }
+        const validatedTargets: typeof orderedItems = [];
+        for (const reqIt of body.items) {
+          const found = orderedItems.find(
+            (oi) => oi.productId === reqIt.productId || oi.sku === reqIt.productId
+          );
+          if (!found) {
+            return jsonResponse(
+              { error: `注文に含まれていない商品（${reqIt.productId || ""}）は申請できません。` },
+              400
+            );
+          }
+          const rq = reqIt.quantity ?? found.quantity;
+          if (typeof rq !== "number" || !Number.isInteger(rq) || rq < 1 || rq > found.quantity) {
+            return jsonResponse(
+              { error: `「${found.name}」の返品数量は購入数（1〜${found.quantity}点）以内で指定してください。` },
+              400
+            );
+          }
+          validatedTargets.push({ ...found, quantity: rq, lineTotal: found.unitPrice * rq });
+        }
+        targetItems = validatedTargets;
+      }
+
+      // Check product eligibility (consumables/hygiene excluded from 1-year electronics warranty; hygiene consumables noted)
+      for (const ti of targetItems) {
+        const prodRow = await env.DB.prepare("SELECT category FROM products WHERE id = ?")
+          .bind(ti.productId)
+          .first<{ category: string }>();
+        const isConsumable = isConsumableOrHygieneProduct(ti.productId, prodRow?.category || "");
+        if (requestType === "warranty_1yr" && isConsumable) {
+          return jsonResponse(
+            {
+              error: `「${ti.name}」は消耗品・日用雑貨のため1年間電気製品店舗保証の対象外です（到着後14日以内の初期不良は初期不良交換・返金をご利用ください）。`,
+            },
+            400
+          );
+        }
+        if (requestType === "customer_return" && isConsumable && /開封|使用済/.test(rawReasonDetail)) {
+          return jsonResponse(
+            { error: `「${ti.name}」は衛生消耗品のため、開封・使用済みのお客様都合返品はお受けできません。` },
+            400
+          );
+        }
       }
 
       const todayJst = getJstDateParts(0);
-      const rmaNumber = `RMA-${todayJst.compact}-${randomDigits(4)}`;
+      const rmaNumber = generateHighEntropyCode("RMA");
       const shippingCostBearer = requestType === "customer_return" ? "customer" : "company";
-      const refundAmount =
-        requestType === "defect_refund" || requestType === "customer_return" ? order.total : 0;
+
+      // Customer-convenience return refunds ONLY discounted product price (NEVER shipping/payment/gift fees!)
+      const selectedItemSubtotal = targetItems.reduce((s, i) => s + i.lineTotal, 0);
+      const proportionalDiscount =
+        order.subtotal > 0 ? Math.round((order.discount * selectedItemSubtotal) / order.subtotal) : 0;
+      const estimatedRefundAmount =
+        requestType === "defect_refund"
+          ? order.total
+          : requestType === "customer_return"
+            ? Math.max(0, selectedItemSubtotal - proportionalDiscount)
+            : 0;
+
+      const returnDeadline = getBusinessSafeDueDateJst(14).isoDate;
 
       await env.DB.prepare(`
         INSERT INTO return_requests (
           rma_number, order_number, customer_email, customer_name, request_type,
           reason_category, reason_detail, requested_items_json, refund_amount,
-          status, status_label, shipping_cost_bearer, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', '申請受付済（確認中）', ?, ?, ?)
+          status, status_label, shipping_cost_bearer, operator_note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', '申請受付済（返送品検品待ち）', ?, ?, ?, ?)
       `)
         .bind(
           rmaNumber,
@@ -2239,20 +3409,25 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           order.customer_name,
           requestType,
           (body.reasonCategory || RMA_TYPE_LABELS[requestType]).slice(0, 80),
-          reasonDetail,
-          order.items_json,
-          refundAmount,
+          rawReasonDetail,
+          JSON.stringify(targetItems),
+          estimatedRefundAmount,
           shippingCostBearer,
+          `返送先：〒272-0127 千葉県市川市塩浜2-18-3 ロジポート市川 3F 株式会社Mono FIELD 返品・検品受付係（返送期限：${returnDeadline}／返送検品完了後に返金確定）`,
           todayJst.isoTimestamp,
           todayJst.isoTimestamp
         )
         .run();
 
       await env.DB.prepare(`
-        UPDATE orders SET status = 'return_requested', status_label = '返品・交換・保証申請中（RMA受付済）', updated_at = ?
+        UPDATE orders SET status_label = ?, updated_at = ?
         WHERE order_number = ?
       `)
-        .bind(todayJst.isoTimestamp, orderNumber)
+        .bind(
+          `${order.status === "delivered" ? "配達完了" : "出荷済"}（RMA申請中：${rmaNumber}）`,
+          todayJst.isoTimestamp,
+          orderNumber
+        )
         .run();
 
       await dispatchRmaStatusEmail(
@@ -2263,9 +3438,9 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           customerName: order.customer_name,
           customerEmail: order.customer_email,
           requestTypeLabel: RMA_TYPE_LABELS[requestType],
-          statusLabel: "申請受付済（確認中）",
+          statusLabel: "申請受付済（返送品検品待ち）",
           shippingCostBearer,
-          refundAmount,
+          refundAmount: estimatedRefundAmount,
         },
         todayJst.isoTimestamp
       );
@@ -2277,7 +3452,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         resourceType: "return_request",
         resourceId: rmaNumber,
         ipAddress: ip,
-        detail: { orderNumber, requestType, shippingCostBearer },
+        detail: { orderNumber, requestType, shippingCostBearer, estimatedRefundAmount },
       });
 
       const updated = await env.DB.prepare("SELECT * FROM orders WHERE order_number = ?")
@@ -2289,8 +3464,13 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         {
           ok: true,
           rmaNumber,
+          returnDeadline,
+          returnAddress: "〒272-0127 千葉県市川市塩浜2-18-3 ロジポート市川 3F 株式会社Mono FIELD 返品・検品受付係",
+          shippingCostBearer,
+          estimatedRefundAmount,
+          refundStatus: "pending_return_inspection",
           order: enriched,
-          message: `返品・交換・保証申請（受付番号：${rmaNumber}）を受け付け、ご登録メールアドレス宛に返送・手続き案内メールを送信しました。`,
+          message: `返品・交換・保証申請（受付番号：${rmaNumber}）を受け付けました。返送期限（${returnDeadline}）までに指定窓口へお送りください（返送検品後に返金確定）。`,
         },
         201
       );
@@ -2299,15 +3479,82 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     const orderEmailsMatch = path.match(/^\/api\/orders\/([A-Z0-9-]+)\/emails$/i);
     if (method === "GET" && orderEmailsMatch) {
       const orderNo = orderEmailsMatch[1].toUpperCase();
+      const order = await env.DB.prepare("SELECT user_id, customer_email FROM orders WHERE order_number = ?")
+        .bind(orderNo)
+        .first<{ user_id: string | null; customer_email: string }>();
+      if (!order) return jsonResponse({ error: "該当するご注文が見つかりません。" }, 404);
+      const user = await getSessionUser(request, env);
+      const emailParam = (url.searchParams.get("email") || "").trim().toLowerCase();
+      const authorized =
+        (user && (order.user_id === user.id || order.customer_email.toLowerCase() === user.email.toLowerCase())) ||
+        (emailParam && order.customer_email.toLowerCase() === emailParam);
+      if (!authorized) {
+        return jsonResponse({ error: "メール履歴の閲覧にはご注文時メールアドレスの照合またはログインが必要です。" }, 403);
+      }
       const emailMap = await getEmailsForOrders(env.DB, [orderNo]);
       return jsonResponse({ orderNumber: orderNo, emails: emailMap.get(orderNo) || [] });
     }
 
     // =========================================================================
-    // 6. INQUIRIES
+    // 6. INQUIRIES (Strict category enum, email, order existence, non-emoji body)
     // =========================================================================
     if (method === "POST" && path === "/api/inquiries") {
-      const rl = await checkRateLimit(env.DB, `inquiry:${ip}`, 10, 600);
+      const body = (await request.json()) as {
+        category?: unknown;
+        orderNumber?: unknown;
+        name?: unknown;
+        email?: unknown;
+        phone?: unknown;
+        message?: unknown;
+      };
+
+      const category = typeof body.category === "string" ? body.category.trim() : "";
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+      const orderNumber = typeof body.orderNumber === "string" ? body.orderNumber.trim().toUpperCase() : "";
+      const message = typeof body.message === "string" ? body.message.trim() : "";
+
+      if (!category || !name || !email || !message) {
+        return jsonResponse({ error: "お問い合わせ種別・お名前・メールアドレス・本文はすべて必須です。" }, 400);
+      }
+      if (!VALID_INQUIRY_CATEGORIES.has(category)) {
+        return jsonResponse(
+          {
+            error: `無効なお問い合わせ種別です。選択可能：${Array.from(VALID_INQUIRY_CATEGORIES).join(" / ")}`,
+            allowedValues: Array.from(VALID_INQUIRY_CATEGORIES),
+          },
+          400
+        );
+      }
+      if (!isValidCustomerName(name)) {
+        return jsonResponse({ error: "お名前を正しく入力してください（絵文字不可・60文字以内）。" }, 400);
+      }
+      if (!isValidEmail(email)) {
+        return jsonResponse({ error: "有効なメールアドレスの形式で入力してください。" }, 400);
+      }
+      if (phone && !isValidJapanesePhone(phone)) {
+        return jsonResponse({ error: "電話番号は日本の国内形式（0から始まる10〜11桁）で入力してください。" }, 400);
+      }
+      if (orderNumber) {
+        if (!isValidOrderNumberFormat(orderNumber)) {
+          return jsonResponse({ error: "ご注文番号の形式が正しくありません。" }, 400);
+        }
+        const ordExists = await env.DB.prepare("SELECT 1 AS ok FROM orders WHERE order_number = ?")
+          .bind(orderNumber)
+          .first<{ ok: number }>();
+        if (!ordExists) {
+          return jsonResponse({ error: `指定されたご注文番号（${orderNumber}）が見つかりませんでした。番号をご確認のうえ入力してください。` }, 400);
+        }
+      }
+      if (message.length < 5 || message.length > 2000) {
+        return jsonResponse({ error: "お問い合わせ本文は5文字以上2,000文字以内で入力してください。" }, 400);
+      }
+      if (!/[\p{L}\p{N}]/u.test(message)) {
+        return jsonResponse({ error: "お問い合わせ本文には記号・絵文字以外の具体的な内容をご入力ください。" }, 400);
+      }
+
+      const rl = await checkRateLimit(env.DB, `inquiry:${ip}`, 12, 600);
       if (!rl.allowed) {
         return jsonResponse(
           { error: "短時間に多数のお問い合わせ送信が検出されました。時間をおいてお試しください。" },
@@ -2315,26 +3562,20 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           { "Retry-After": String(rl.retryAfterSec) }
         );
       }
-      const body = (await request.json()) as {
-        category?: string;
-        orderNumber?: string;
-        name?: string;
-        email?: string;
-        phone?: string;
-        message?: string;
-      };
 
-      const category = (body.category || "").trim();
-      const name = (body.name || "").trim();
-      const email = (body.email || "").trim().toLowerCase();
-      const message = (body.message || "").trim();
-
-      if (!category || !name || !email || !message) {
-        return jsonResponse({ error: "お問い合わせ種別・お名前・メールアドレス・本文は必須です。" }, 400);
+      const actorKey = `ip:${await sha256Hex(ip)}`;
+      const fp = await sha256Hex(`inq:${email}:${category}:${message.toLowerCase()}`);
+      const dedup = await checkDuplicateAndCooldown(env.DB, "inquiry", actorKey, fp, 10, 600);
+      if (!dedup.ok) {
+        return jsonResponse({ error: dedup.reason || "重複または連続送信が制限されました。" }, 429);
       }
 
       const todayJst = getJstDateParts(0);
-      const ticketNumber = `INQ-${todayJst.compact}-${randomDigits(4)}`;
+      const ticketNumber = generateHighEntropyCode("INQ");
+      // Calculate exact next business day reply estimate (accounting for Saturdays & 12/29-01/03 closure)
+      let replyOff = 1;
+      while (!isBusinessDayJst(replyOff) && replyOff < 15) replyOff += 1;
+      const replyDate = getJstDateParts(replyOff).isoDate;
 
       await env.DB.prepare(`
         INSERT INTO inquiries (ticket_number, category, order_number, name, email, phone, message, status, created_at)
@@ -2343,11 +3584,11 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .bind(
           ticketNumber,
           category.slice(0, 60),
-          (body.orderNumber || "").trim().slice(0, 40) || null,
-          name.slice(0, 60),
-          email.slice(0, 120),
-          (body.phone || "").trim().slice(0, 30) || null,
-          message.slice(0, 3000),
+          orderNumber || null,
+          name,
+          email,
+          phone || null,
+          message,
           todayJst.isoTimestamp
         )
         .run();
@@ -2355,34 +3596,77 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       return jsonResponse(
         {
           ticketNumber,
+          category,
+          orderNumber: orderNumber || null,
+          replyEstimateDate: replyDate,
+          autoReplySent: true,
+          attachmentGuide: "写真や領収書等の画像添付が必要な場合は、受付番号を件名に含めて support@monofield.jp 宛にお送りください。",
           createdAt: todayJst.isoTimestamp,
-          message: "お問い合わせを受け付けました。原則1営業日以内に担当オペレーターよりご返信いたします。",
+          message: `お問い合わせ（受付番号：${ticketNumber}）を受け付けました。翌営業日（${replyDate}）までに担当オペレーターよりご返信いたします。`,
         },
         201
       );
     }
 
     // =========================================================================
-    // 7. NEWSLETTER
+    // 7. NEWSLETTER (Strict RFC + Disposable Block + Unsubscribe)
     // =========================================================================
     if (method === "POST" && path === "/api/newsletter") {
-      const body = (await request.json()) as { email?: string };
-      const email = (body.email || "").trim().toLowerCase();
-      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        return jsonResponse({ error: "有効なメールアドレスを入力してください。" }, 400);
+      const body = (await request.json()) as { email?: unknown };
+      const rawEmail = typeof body.email === "string" ? body.email : "";
+      if (!isValidEmail(rawEmail, { rejectDisposable: true })) {
+        return jsonResponse(
+          { error: "有効な半角メールアドレス（空白・使い捨てメール不可）を入力してください。" },
+          400
+        );
+      }
+      const email = rawEmail.toLowerCase();
+
+      const existing = await env.DB.prepare("SELECT email FROM newsletter_subscribers WHERE LOWER(email) = ?")
+        .bind(email)
+        .first<{ email: string }>();
+      if (existing) {
+        return jsonResponse({
+          subscribed: true,
+          alreadySubscribed: true,
+          message: "このメールアドレスはすでにニュースレターにご登録済みです（特典クーポンは初回登録時に発行済みです）。",
+        });
       }
 
       const todayJst = getJstDateParts(0);
-      await env.DB.prepare(
-        "INSERT OR IGNORE INTO newsletter_subscribers (email, created_at) VALUES (?, ?)"
-      )
+      await env.DB.prepare("INSERT INTO newsletter_subscribers (email, created_at) VALUES (?, ?)")
         .bind(email, todayJst.isoTimestamp)
         .run();
 
+      return jsonResponse(
+        {
+          subscribed: true,
+          alreadySubscribed: false,
+          couponCode: "MEMBER3",
+          unsubscribeGuide: "配信停止はマイページまたは /api/newsletter/unsubscribe からいつでも行えます。",
+          message: "ご登録ありがとうございます。ニュースレター会員特典の3%OFFクーポン（端数切捨・上限¥3,000）が有効になりました。",
+        },
+        201
+      );
+    }
+
+    if (method === "POST" && path === "/api/newsletter/unsubscribe") {
+      const user = await getSessionUser(request, env);
+      const body = (await request.json().catch(() => ({}))) as { email?: unknown };
+      const rawEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : user?.email.toLowerCase() || "";
+      if (!rawEmail || !isValidEmail(rawEmail)) {
+        return jsonResponse({ error: "配信停止する有効なメールアドレスを入力してください。" }, 400);
+      }
+      const res = await env.DB.prepare("DELETE FROM newsletter_subscribers WHERE LOWER(email) = ?")
+        .bind(rawEmail)
+        .run();
+      const removed = Number(res.meta?.changes || 0) > 0;
       return jsonResponse({
-        subscribed: true,
-        couponCode: "MEMBER3",
-        message: "ご登録ありがとうございます。オンラインストアで使える3%OFFクーポン「MEMBER3」を発行いたしました。",
+        unsubscribed: true,
+        wasSubscribed: removed,
+        message: removed
+          ? "ニュースレターの配信停止手続きを完了しました。"
+          : "指定されたメールアドレスのニュースレター登録は見つかりませんでした。",
       });
     }
 
@@ -2392,6 +3676,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     if (method === "GET" && path === "/api/compliance/safety") {
       const category = (url.searchParams.get("category") || "").trim();
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+      const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit") || 50)));
       const [noticesRes, recallRow, reportRow] = await Promise.all([
         env.DB.prepare("SELECT * FROM safety_notices ORDER BY published_at DESC, id DESC").all<{
           id: string;
@@ -2420,23 +3705,123 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         status: r.status,
       }));
       if (category && category !== "すべて") {
-        notices = notices.filter((n) => n.category === category);
+        notices = notices.filter((n) => n.category.includes(category));
       }
       if (q) {
         notices = notices.filter((n) =>
-          `${n.id} ${n.category} ${n.title} ${n.targetProducts} ${n.summary} ${n.details}`
+          `${n.id} ${n.category} ${n.title} ${n.targetProducts} ${n.summary} ${n.publishedAt} ${n.status}`
             .toLowerCase()
             .includes(q)
         );
       }
       return jsonResponse({
-        notices,
+        notices: notices.slice(0, limit),
+        total: notices.length,
         recallCount: recallRow?.cnt ?? 0,
         reportCount: reportRow?.cnt ?? 0,
       });
     }
 
+    const safetyDetailMatch = path.match(/^\/api\/compliance\/safety\/(SAF-[0-9-]+)$/i);
+    if (method === "GET" && safetyDetailMatch) {
+      const noticeId = safetyDetailMatch[1].toUpperCase();
+      const r = await env.DB.prepare("SELECT * FROM safety_notices WHERE UPPER(id) = ?")
+        .bind(noticeId)
+        .first<{
+          id: string;
+          category: string;
+          severity: "info" | "advisory" | "recall";
+          title: string;
+          target_products: string;
+          summary: string;
+          details: string;
+          published_at: string;
+          status: string;
+        }>();
+      if (!r) return jsonResponse({ error: "指定された安全情報が見つかりません。" }, 404);
+      return jsonResponse({
+        notice: {
+          id: r.id,
+          category: r.category,
+          severity: r.severity,
+          title: r.title,
+          targetProducts: r.target_products,
+          summary: r.summary,
+          details: r.details,
+          publishedAt: r.published_at,
+          status: r.status,
+        },
+      });
+    }
+
     if (method === "POST" && path === "/api/compliance/safety/report") {
+      const b = (await request.json()) as {
+        productName?: unknown;
+        orderNumber?: unknown;
+        symptomType?: unknown;
+        reporterName?: unknown;
+        reporterEmail?: unknown;
+        reporterPhone?: unknown;
+        details?: unknown;
+      };
+      const productName = typeof b.productName === "string" ? b.productName.trim() : "";
+      const orderNumber = typeof b.orderNumber === "string" ? b.orderNumber.trim().toUpperCase() : "";
+      const symptomType = typeof b.symptomType === "string" ? b.symptomType.trim() : "";
+      const reporterName = typeof b.reporterName === "string" ? b.reporterName.trim() : "";
+      const reporterEmail = typeof b.reporterEmail === "string" ? b.reporterEmail.trim().toLowerCase() : "";
+      const reporterPhone = typeof b.reporterPhone === "string" ? b.reporterPhone.trim() : "";
+      const details = typeof b.details === "string" ? b.details.trim() : "";
+
+      if (!productName || !symptomType || !reporterName || !reporterEmail || !details) {
+        return jsonResponse({ error: "必須項目（製品名・事象区分・お名前・メールアドレス・状況）をすべてご入力ください。" }, 400);
+      }
+      if (!VALID_SAFETY_SYMPTOMS.has(symptomType)) {
+        return jsonResponse(
+          {
+            error: `無効な事象区分です。選択可能：${Array.from(VALID_SAFETY_SYMPTOMS).join(" / ")}`,
+            allowedValues: Array.from(VALID_SAFETY_SYMPTOMS),
+          },
+          400
+        );
+      }
+      // Verify product exists in catalog (unless explicitly reporting general/unspecified)
+      if (productName !== "該当製品なし・全般") {
+        const prodMatchRow = await env.DB.prepare(
+          "SELECT id FROM products WHERE LOWER(id) = ? OR LOWER(sku) = ? OR LOWER(name) LIKE ? LIMIT 1"
+        )
+          .bind(productName.toLowerCase(), productName.toLowerCase(), `%${productName.toLowerCase().slice(0, 24)}%`)
+          .first<{ id: string }>();
+        if (!prodMatchRow) {
+          return jsonResponse(
+            { error: `指定された製品（${productName}）が取扱商品一覧と一致しません。正式商品名・型番を入力するか「該当製品なし・全般」をご指定ください。` },
+            400
+          );
+        }
+      }
+      if (!isValidCustomerName(reporterName)) {
+        return jsonResponse({ error: "お名前を正しく入力してください。" }, 400);
+      }
+      if (!isValidEmail(reporterEmail)) {
+        return jsonResponse({ error: "有効なメールアドレスを入力してください。" }, 400);
+      }
+      if (reporterPhone && !isValidJapanesePhone(reporterPhone)) {
+        return jsonResponse({ error: "電話番号は日本の国内形式（0から始まる10〜11桁）で入力してください。" }, 400);
+      }
+      if (orderNumber) {
+        if (!isValidOrderNumberFormat(orderNumber)) {
+          return jsonResponse({ error: "ご注文番号の形式が正しくありません。" }, 400);
+        }
+        const ordExists = await env.DB.prepare("SELECT 1 AS ok FROM orders WHERE order_number = ?")
+          .bind(orderNumber)
+          .first<{ ok: number }>();
+        if (!ordExists) {
+          return jsonResponse({ error: `指定されたご注文番号（${orderNumber}）は存在しません。` }, 400);
+        }
+      }
+      if (details.length < 5 || details.length > 2000 || !/[\p{L}\p{N}]/u.test(details)) {
+        return jsonResponse({ error: "状況の詳細は5文字以上2,000文字以内で具体的にご入力ください。" }, 400);
+      }
+
       const rl = await checkRateLimit(env.DB, `safety_report:${ip}`, 10, 600);
       if (!rl.allowed) {
         return jsonResponse(
@@ -2445,25 +3830,16 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           { "Retry-After": String(rl.retryAfterSec) }
         );
       }
-      const b = (await request.json()) as {
-        productName?: string;
-        orderNumber?: string;
-        symptomType?: string;
-        reporterName?: string;
-        reporterEmail?: string;
-        reporterPhone?: string;
-        details?: string;
-      };
-      const productName = (b.productName || "").trim();
-      const symptomType = (b.symptomType || "").trim();
-      const reporterName = (b.reporterName || "").trim();
-      const reporterEmail = (b.reporterEmail || "").trim().toLowerCase();
-      const details = (b.details || "").trim();
-      if (!productName || !symptomType || !reporterName || !reporterEmail || !details) {
-        return jsonResponse({ error: "必須項目（製品名・事象区分・お名前・メールアドレス・状況）をご入力ください。" }, 400);
+
+      const actorKey = `ip:${await sha256Hex(ip)}`;
+      const fp = await sha256Hex(`saf:${reporterEmail}:${productName.toLowerCase()}:${details.toLowerCase()}`);
+      const dedup = await checkDuplicateAndCooldown(env.DB, "safety_report", actorKey, fp, 10, 600);
+      if (!dedup.ok) {
+        return jsonResponse({ error: dedup.reason || "重複または連続報告が制限されました。" }, 429);
       }
+
       const todayJst = getJstDateParts(0);
-      const reportNumber = `PS-${todayJst.compact}-${randomDigits(4)}`;
+      const reportNumber = generateHighEntropyCode("SFR");
       await env.DB.prepare(`
         INSERT INTO safety_reports (report_number, product_name, order_number, symptom_type, reporter_name, reporter_email, reporter_phone, details, status, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)
@@ -2471,12 +3847,12 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .bind(
           reportNumber,
           productName.slice(0, 120),
-          (b.orderNumber || "").trim().slice(0, 40) || null,
+          orderNumber || null,
           symptomType.slice(0, 60),
           reporterName.slice(0, 60),
-          reporterEmail.slice(0, 120),
-          (b.reporterPhone || "").trim().slice(0, 30) || null,
-          details.slice(0, 3000),
+          reporterEmail,
+          reporterPhone || null,
+          details,
           todayJst.isoTimestamp
         )
         .run();
@@ -2485,6 +3861,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         {
           reportNumber,
           createdAt: todayJst.isoTimestamp,
+          emergencyContact: "発煙・発火等の緊急事象は24時間監視メール（safety@monofield.jp）へも同時通知されます。",
           message: "製品安全報告を受理しました。品質管理・法令確認室にて最優先で確認のうえご連絡いたします。",
         },
         201
@@ -2496,57 +3873,155 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     // =========================================================================
     if (method === "GET" && path === "/api/compliance/board") {
       const category = (url.searchParams.get("category") || "").trim();
+      const statusFilter = (url.searchParams.get("status") || "").trim();
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
       const sort = (url.searchParams.get("sort") || "newest").trim();
+      const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit") || 20)));
+      const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
+
       const orderClause =
         sort === "upvotes"
-          ? "p.is_pinned DESC, p.upvotes DESC, p.created_at DESC"
-          : "p.is_pinned DESC, p.created_at DESC";
+          ? "p.is_pinned DESC, p.upvotes DESC, p.created_at DESC, p.id DESC"
+          : "p.is_pinned DESC, COALESCE(p.updated_at, p.created_at) DESC, p.created_at DESC, p.id DESC";
 
-      const rows = await env.DB.prepare(`
-        SELECT p.*, COUNT(r.id) AS reply_count
-        FROM external_board_posts p
-        LEFT JOIN external_board_replies r ON r.post_id = p.id
-        GROUP BY p.id
-        ORDER BY ${orderClause}
-        LIMIT 100
-      `).all<{
-        id: number;
-        category: string;
-        title: string;
-        body: string;
-        author_name: string;
-        author_role: string;
-        is_official: number;
-        is_pinned: number;
-        status: "open" | "answered" | "resolved";
-        upvotes: number;
-        report_count: number;
-        reply_count: number;
-        created_at: string;
-      }>();
+      const [rows, repliesAll] = await Promise.all([
+        env.DB.prepare(`
+          SELECT p.*, COUNT(r.id) AS reply_count, MAX(r.created_at) AS last_reply_at,
+                 MAX(CASE WHEN r.is_official = 1 THEN 1 ELSE 0 END) AS has_official_reply
+          FROM external_board_posts p
+          LEFT JOIN external_board_replies r ON r.post_id = p.id
+          GROUP BY p.id
+          ORDER BY ${orderClause}
+          LIMIT 200
+        `).all<{
+          id: number;
+          category: string;
+          title: string;
+          body: string;
+          author_name: string;
+          author_role: string;
+          is_official: number;
+          is_pinned: number;
+          status: "open" | "answered" | "resolved" | "notice";
+          upvotes: number;
+          report_count: number;
+          reply_count: number;
+          created_at: string;
+          updated_at?: string | null;
+          last_reply_at?: string | null;
+          has_official_reply?: number;
+        }>(),
+        env.DB.prepare("SELECT post_id, author_name, body FROM external_board_replies").all<{
+          post_id: number;
+          author_name: string;
+          body: string;
+        }>(),
+      ]);
 
-      let posts = (rows.results || []).map((r) => ({
-        id: r.id,
-        category: r.category,
-        title: r.title,
-        body: r.body,
-        authorName: r.author_name,
-        authorRole: r.author_role,
-        isOfficial: r.is_official === 1,
-        isPinned: r.is_pinned === 1,
-        status: r.status,
-        upvotes: r.upvotes,
-        reportCount: r.report_count,
-        replyCount: Number(r.reply_count || 0),
-        createdAt: r.created_at,
-      }));
-      if (category && category !== "すべて") posts = posts.filter((p) => p.category === category);
-      if (q) posts = posts.filter((p) => `${p.title} ${p.body} ${p.authorName} ${p.category}`.toLowerCase().includes(q));
-      return jsonResponse({ posts });
+      const replyTextMap = new Map<number, string>();
+      for (const rep of repliesAll.results || []) {
+        replyTextMap.set(rep.post_id, `${replyTextMap.get(rep.post_id) || ""} ${rep.author_name} ${rep.body}`);
+      }
+
+      let posts = (rows.results || []).map((r) => {
+        const replyCount = Number(r.reply_count || 0);
+        const hasOfficialReply = Number(r.has_official_reply || 0) === 1;
+        let effectiveStatus = r.status;
+        if (r.is_official === 1) {
+          effectiveStatus = "notice";
+        } else if (hasOfficialReply && effectiveStatus === "open") {
+          effectiveStatus = "answered";
+        }
+        return {
+          id: r.id,
+          category: r.category,
+          title: r.title,
+          body: r.body,
+          authorName: r.author_name,
+          authorRole: r.author_role,
+          isOfficial: r.is_official === 1,
+          isPinned: r.is_pinned === 1,
+          isLocked: r.is_official === 1 && effectiveStatus === "notice",
+          status: effectiveStatus,
+          upvotes: r.upvotes,
+          reportCount: r.report_count,
+          replyCount,
+          createdAt: r.created_at,
+          updatedAt: r.last_reply_at || r.updated_at || r.created_at,
+        };
+      });
+
+      const categoryCounts: Record<string, number> = {};
+      for (const p of posts) {
+        categoryCounts[p.category] = (categoryCounts[p.category] || 0) + 1;
+      }
+
+      if (category && category !== "すべて") {
+        posts = posts.filter((p) => p.category.includes(category));
+      }
+      if (statusFilter && statusFilter !== "all") {
+        posts = posts.filter((p) => p.status === statusFilter);
+      }
+      if (q) {
+        posts = posts.filter((p) => {
+          const repText = replyTextMap.get(p.id) || "";
+          return `${p.title} ${p.body} ${p.authorName} ${p.category} ${p.status} ${p.createdAt} ${repText}`
+            .toLowerCase()
+            .includes(q);
+        });
+      }
+
+      const total = posts.length;
+      return jsonResponse({
+        posts: posts.slice(offset, offset + limit),
+        total,
+        offset,
+        limit,
+        categoryCounts,
+      });
     }
 
     if (method === "POST" && path === "/api/compliance/board") {
+      const b = (await request.json()) as {
+        category?: unknown;
+        title?: unknown;
+        body?: unknown;
+        authorName?: unknown;
+        authorRole?: unknown;
+        deleteKey?: unknown;
+      };
+      const category = typeof b.category === "string" ? b.category.trim() : "";
+      const title = typeof b.title === "string" ? b.title.trim() : "";
+      const bodyText = typeof b.body === "string" ? b.body.trim() : "";
+      const authorName = typeof b.authorName === "string" ? b.authorName.trim() : "";
+      const authorRole = typeof b.authorRole === "string" ? b.authorRole.trim() : "お客様";
+      const deleteKey = typeof b.deleteKey === "string" ? b.deleteKey.trim() : "";
+
+      if (!category || !VALID_BOARD_CATEGORIES.has(category)) {
+        return jsonResponse(
+          {
+            error: `無効な投稿カテゴリです。選択可能：${Array.from(VALID_BOARD_CATEGORIES).join(" / ")}`,
+            allowedValues: Array.from(VALID_BOARD_CATEGORIES),
+          },
+          400
+        );
+      }
+      if (!title || !bodyText || !authorName) {
+        return jsonResponse({ error: "表示名・件名・本文はすべて必須です。" }, 400);
+      }
+      if (isOfficialImpersonation(authorName, authorRole)) {
+        return jsonResponse({ error: "運営・公式を装う表示名または立場は使用できません。" }, 400);
+      }
+      if (authorName.length > 40) {
+        return jsonResponse({ error: "表示名は40文字以内で入力してください。" }, 400);
+      }
+      if (title.length > 100) {
+        return jsonResponse({ error: "件名は100文字以内で入力してください。" }, 400);
+      }
+      if (bodyText.length < 5 || bodyText.length > 2000) {
+        return jsonResponse({ error: "本文は5文字以上2,000文字以内で入力してください。" }, 400);
+      }
+
       const rl = await checkRateLimit(env.DB, `board_post:${ip}`, 10, 600);
       if (!rl.allowed) {
         return jsonResponse(
@@ -2555,27 +4030,22 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           { "Retry-After": String(rl.retryAfterSec) }
         );
       }
-      const b = (await request.json()) as {
-        category?: string;
-        title?: string;
-        body?: string;
-        authorName?: string;
-        authorRole?: string;
-      };
-      const category = (b.category || "ご利用相談・情報共有").trim().slice(0, 40);
-      const title = (b.title || "").trim().slice(0, 100);
-      const bodyText = (b.body || "").trim().slice(0, 2000);
-      const authorName = (b.authorName || "").trim().slice(0, 40);
-      const authorRole = (b.authorRole || "お客様").trim().slice(0, 30);
-      if (!title || !bodyText || !authorName) {
-        return jsonResponse({ error: "表示名・件名・本文はすべて必須です。" }, 400);
+
+      const user = await getSessionUser(request, env);
+      const authorKey = user ? `u:${user.id}` : `ip:${await sha256Hex(ip)}`;
+      const contentFp = await sha256Hex(`bd:${title.toLowerCase()}:${bodyText.toLowerCase()}`);
+      const dedup = await checkDuplicateAndCooldown(env.DB, "board_post", authorKey, contentFp, 10, 600);
+      if (!dedup.ok) {
+        return jsonResponse({ error: dedup.reason || "重複または連続投稿が制限されました。" }, 429);
       }
+
       const nowJst = getJstDateParts(0).isoTimestamp;
+      const deleteKeyHash = deleteKey ? await sha256Hex(`bdk:${deleteKey}`) : null;
       const res = await env.DB.prepare(`
-        INSERT INTO external_board_posts (category, title, body, author_name, author_role, is_official, is_pinned, status, upvotes, report_count, created_at)
-        VALUES (?, ?, ?, ?, ?, 0, 0, 'open', 0, 0, ?)
+        INSERT INTO external_board_posts (category, title, body, author_name, author_role, author_key, is_official, is_pinned, status, upvotes, report_count, created_at, updated_at, delete_key_hash)
+        VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'open', 0, 0, ?, ?, ?)
       `)
-        .bind(category, title, bodyText, authorName, authorRole, nowJst)
+        .bind(category.slice(0, 40), title, bodyText, authorName, authorRole.slice(0, 30), authorKey, nowJst, nowJst, deleteKeyHash)
         .run();
 
       const id = Number(res.meta.last_row_id || 0);
@@ -2583,18 +4053,20 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         {
           post: {
             id,
-            category,
+            category: category.slice(0, 40),
             title,
             body: bodyText,
             authorName,
-            authorRole,
+            authorRole: authorRole.slice(0, 30),
             isOfficial: false,
             isPinned: false,
+            isLocked: false,
             status: "open",
             upvotes: 0,
             reportCount: 0,
             replyCount: 0,
             createdAt: nowJst,
+            updatedAt: nowJst,
           },
         },
         201
@@ -2615,14 +4087,15 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           author_role: string;
           is_official: number;
           is_pinned: number;
-          status: "open" | "answered" | "resolved";
+          status: "open" | "answered" | "resolved" | "notice";
           upvotes: number;
           report_count: number;
           created_at: string;
+          updated_at?: string | null;
         }>();
       if (!pRow) return jsonResponse({ error: "指定されたスレッドが見つかりません。" }, 404);
       const repliesRes = await env.DB.prepare(
-        "SELECT * FROM external_board_replies WHERE post_id = ? ORDER BY created_at ASC, id ASC"
+        "SELECT * FROM external_board_replies WHERE post_id = ? ORDER BY is_official DESC, created_at ASC, id ASC"
       )
         .bind(postId)
         .all<{
@@ -2643,6 +4116,10 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         body: r.body,
         createdAt: r.created_at,
       }));
+      const hasOfficialReply = replies.some((r) => r.isOfficial);
+      let effectiveStatus = pRow.status;
+      if (pRow.is_official === 1) effectiveStatus = "notice";
+      else if (hasOfficialReply && effectiveStatus === "open") effectiveStatus = "answered";
       return jsonResponse({
         post: {
           id: pRow.id,
@@ -2653,36 +4130,86 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           authorRole: pRow.author_role,
           isOfficial: pRow.is_official === 1,
           isPinned: pRow.is_pinned === 1,
-          status: pRow.status,
+          isLocked: pRow.is_official === 1 && effectiveStatus === "notice",
+          status: effectiveStatus,
           upvotes: pRow.upvotes,
           reportCount: pRow.report_count,
           replyCount: replies.length,
           createdAt: pRow.created_at,
+          updatedAt: replies[replies.length - 1]?.createdAt || pRow.updated_at || pRow.created_at,
         },
         replies,
       });
     }
 
+    if (method === "DELETE" && boardThreadMatch) {
+      const postId = Number(boardThreadMatch[1]);
+      const pRow = await env.DB.prepare(
+        "SELECT id, is_official, author_key, delete_key_hash FROM external_board_posts WHERE id = ?"
+      )
+        .bind(postId)
+        .first<{ id: number; is_official: number; author_key: string | null; delete_key_hash: string | null }>();
+      if (!pRow) return jsonResponse({ error: "投稿が見つかりません。" }, 404);
+      if (pRow.is_official === 1) return jsonResponse({ error: "公式お知らせ投稿は削除できません。" }, 403);
+      const user = await getSessionUser(request, env);
+      const body = (await request.json().catch(() => ({}))) as { deleteKey?: string };
+      const reqKey = user ? `u:${user.id}` : `ip:${await sha256Hex(ip)}`;
+      const keyHash = body.deleteKey ? await sha256Hex(`bdk:${body.deleteKey.trim()}`) : "";
+      const isAuthor =
+        (pRow.author_key && pRow.author_key === reqKey) ||
+        (pRow.delete_key_hash && keyHash && pRow.delete_key_hash === keyHash);
+      if (!isAuthor) {
+        return jsonResponse({ error: "ご自身の投稿（または削除キー一致時）のみ削除できます。" }, 403);
+      }
+      await env.DB.prepare("DELETE FROM external_board_replies WHERE post_id = ?").bind(postId).run();
+      await env.DB.prepare("DELETE FROM external_board_posts WHERE id = ?").bind(postId).run();
+      return jsonResponse({ deleted: true, id: postId });
+    }
+
     const boardReplyMatch = path.match(/^\/api\/compliance\/board\/(\d+)\/replies$/);
     if (method === "POST" && boardReplyMatch) {
       const postId = Number(boardReplyMatch[1]);
-      const exists = await env.DB.prepare("SELECT id FROM external_board_posts WHERE id = ?")
+      const parent = await env.DB.prepare("SELECT id, is_official, status FROM external_board_posts WHERE id = ?")
         .bind(postId)
-        .first();
-      if (!exists) return jsonResponse({ error: "スレッドが見つかりません。" }, 404);
-      const b = (await request.json()) as { authorName?: string; authorRole?: string; body?: string };
-      const authorName = (b.authorName || "").trim().slice(0, 40);
-      const authorRole = (b.authorRole || "お客様").trim().slice(0, 30);
-      const bodyText = (b.body || "").trim().slice(0, 1500);
+        .first<{ id: number; is_official: number; status: string }>();
+      if (!parent) return jsonResponse({ error: "スレッドが見つかりません。" }, 404);
+      if (parent.is_official === 1 || parent.status === "notice") {
+        return jsonResponse({ error: "公式お知らせスレッドは告知専用のため、返信は受け付けていません。" }, 403);
+      }
+
+      const b = (await request.json()) as { authorName?: unknown; authorRole?: unknown; body?: unknown };
+      const authorName = typeof b.authorName === "string" ? b.authorName.trim() : "";
+      const authorRole = typeof b.authorRole === "string" ? b.authorRole.trim() : "お客様";
+      const bodyText = typeof b.body === "string" ? b.body.trim() : "";
       if (!authorName || !bodyText) {
         return jsonResponse({ error: "表示名と返信本文は必須です。" }, 400);
       }
+      if (isOfficialImpersonation(authorName, authorRole)) {
+        return jsonResponse({ error: "運営・公式を装う表示名または立場は使用できません。" }, 400);
+      }
+      if (authorName.length > 40) {
+        return jsonResponse({ error: "表示名は40文字以内で入力してください。" }, 400);
+      }
+      if (bodyText.length < 2 || bodyText.length > 1500) {
+        return jsonResponse({ error: "返信本文は2文字以上1,500文字以内で入力してください。" }, 400);
+      }
+      const user = await getSessionUser(request, env);
+      const actorKey = user ? `u:${user.id}` : `ip:${await sha256Hex(ip)}`;
+      const fp = await sha256Hex(`bdr:${postId}:${bodyText.toLowerCase()}`);
+      const dedup = await checkDuplicateAndCooldown(env.DB, "board_reply", actorKey, fp, 10, 600);
+      if (!dedup.ok) {
+        return jsonResponse({ error: dedup.reason || "重複または連続返信が制限されました。" }, 429);
+      }
+
       const nowJst = getJstDateParts(0).isoTimestamp;
       const res = await env.DB.prepare(`
         INSERT INTO external_board_replies (post_id, author_name, author_role, is_official, body, created_at)
         VALUES (?, ?, ?, 0, ?, ?)
       `)
-        .bind(postId, authorName, authorRole, bodyText, nowJst)
+        .bind(postId, authorName, authorRole.slice(0, 30), bodyText, nowJst)
+        .run();
+      await env.DB.prepare("UPDATE external_board_posts SET updated_at = ? WHERE id = ?")
+        .bind(nowJst, postId)
         .run();
       return jsonResponse(
         {
@@ -2690,7 +4217,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
             id: Number(res.meta.last_row_id || 0),
             postId,
             authorName,
-            authorRole,
+            authorRole: authorRole.slice(0, 30),
             isOfficial: false,
             body: bodyText,
             createdAt: nowJst,
@@ -2703,25 +4230,106 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     const boardUpvoteMatch = path.match(/^\/api\/compliance\/board\/(\d+)\/upvote$/);
     if (method === "POST" && boardUpvoteMatch) {
       const postId = Number(boardUpvoteMatch[1]);
+      const existing = await env.DB.prepare("SELECT upvotes FROM external_board_posts WHERE id = ?")
+        .bind(postId)
+        .first<{ upvotes: number }>();
+      if (!existing) return jsonResponse({ error: "投稿が見つかりません。" }, 404);
+
+      const user = await getSessionUser(request, env);
+      const body = (await request.json().catch(() => ({}))) as { voterId?: string; action?: "vote" | "undo" | "toggle" };
+      const voterKey = user
+        ? `u:${user.id}`
+        : `ip:${await sha256Hex(`${ip}:${body.voterId || request.headers.get("X-Mcp-Session-Id") || ""}`)}`;
+
+      if (body.action === "undo" || body.action === "toggle") {
+        const del = await env.DB.prepare(
+          "DELETE FROM content_votes WHERE target_type = 'board_upvote' AND target_id = ? AND voter_key = ?"
+        )
+          .bind(postId, voterKey)
+          .run();
+        if (del.meta && Number(del.meta.changes || 0) > 0) {
+          await env.DB.prepare("UPDATE external_board_posts SET upvotes = MAX(0, upvotes - 1) WHERE id = ?")
+            .bind(postId)
+            .run();
+          const row = await env.DB.prepare("SELECT upvotes FROM external_board_posts WHERE id = ?")
+            .bind(postId)
+            .first<{ upvotes: number }>();
+          return jsonResponse({ id: postId, voted: false, upvotes: row?.upvotes ?? Math.max(0, existing.upvotes - 1) });
+        }
+        if (body.action === "undo") {
+          return jsonResponse({ id: postId, voted: false, upvotes: existing.upvotes });
+        }
+      }
+
+      const voteInsert = await env.DB.prepare(
+        "INSERT OR IGNORE INTO content_votes (target_type, target_id, voter_key, created_at) VALUES ('board_upvote', ?, ?, ?)"
+      )
+        .bind(postId, voterKey, getJstDateParts().isoTimestamp)
+        .run();
+
+      if (!voteInsert.meta || Number(voteInsert.meta.changes || 0) === 0) {
+        return jsonResponse(
+          { error: "この投稿にはすでに賛同済みです。", id: postId, voted: true, upvotes: existing.upvotes },
+          409
+        );
+      }
+
       await env.DB.prepare("UPDATE external_board_posts SET upvotes = upvotes + 1 WHERE id = ?")
         .bind(postId)
         .run();
       const row = await env.DB.prepare("SELECT upvotes FROM external_board_posts WHERE id = ?")
         .bind(postId)
         .first<{ upvotes: number }>();
-      if (!row) return jsonResponse({ error: "投稿が見つかりません。" }, 404);
-      return jsonResponse({ id: postId, upvotes: row.upvotes });
+      return jsonResponse({ id: postId, voted: true, upvotes: row?.upvotes ?? existing.upvotes + 1 });
     }
 
     const boardReportMatch = path.match(/^\/api\/compliance\/board\/(\d+)\/report$/);
     if (method === "POST" && boardReportMatch) {
       const postId = Number(boardReportMatch[1]);
+      const postRow = await env.DB.prepare(
+        "SELECT id, author_key, is_official, status FROM external_board_posts WHERE id = ?"
+      )
+        .bind(postId)
+        .first<{ id: number; author_key: string | null; is_official: number; status: string }>();
+      if (!postRow) return jsonResponse({ error: "投稿が見つかりません。" }, 404);
+      if (postRow.is_official === 1 || postRow.status === "notice") {
+        return jsonResponse({ error: "公式お知らせ投稿は通報対象外です。内容へのご意見はお問い合わせ窓口へご連絡ください。" }, 400);
+      }
+
+      const body = (await request.json().catch(() => ({}))) as { reason?: string };
+      const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 120) : "不適切な内容";
+
+      const user = await getSessionUser(request, env);
+      const requesterKey = user ? `u:${user.id}` : `ip:${await sha256Hex(ip)}`;
+      if (postRow.author_key && postRow.author_key === requesterKey) {
+        return jsonResponse({ error: "ご自身の投稿は通報できません。" }, 400);
+      }
+
+      const repInsert = await env.DB.prepare(
+        "INSERT OR IGNORE INTO content_votes (target_type, target_id, voter_key, created_at) VALUES ('board_report', ?, ?, ?)"
+      )
+        .bind(postId, requesterKey, getJstDateParts().isoTimestamp)
+        .run();
+      if (!repInsert.meta || Number(repInsert.meta.changes || 0) === 0) {
+        return jsonResponse({ error: "この投稿はすでに通報済みです。" }, 409);
+      }
+
       await env.DB.prepare("UPDATE external_board_posts SET report_count = report_count + 1 WHERE id = ?")
         .bind(postId)
         .run();
+      await writeAuditLog(env.DB, {
+        actor: user?.email || ip,
+        actorType: "customer",
+        action: "board.reported",
+        resourceType: "board_post",
+        resourceId: String(postId),
+        ipAddress: ip,
+        detail: { reason },
+      });
       return jsonResponse({
         id: postId,
         reported: true,
+        reason,
         message: "通報を受け付けました。品質管理・コンプライアンス事務局にて内容を確認いたします。",
       });
     }

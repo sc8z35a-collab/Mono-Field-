@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { COMPANY } from "../data/companyAndLegal";
 import { callMcpRpc } from "../lib/api";
 
 interface MuseAndMcpPageProps {
@@ -9,30 +10,62 @@ interface MuseAndMcpPageProps {
 
 const MCP_ENDPOINT = "https://mono-field.pages.dev/mcp";
 
-const MUSE_CHAT_PROMPT = `Mono FIELD公式オンラインストアのカスタムコネクターを作成してスキルとして保存してください。
-- リモートMCPサーバーURL: https://mono-field.pages.dev/mcp
-- トランスポート: Streamable HTTP (JSON-RPC 2.0)
-- 認証: 公開操作は不要（認証なし）
-公式MCP SDKで接続し、tools/list・catalog・rankings・compliance を疎通確認してから、今後の会話でも低トークンで利用できるよう再利用可能なスキルとして保存してください。`;
+const MUSE_CHAT_PROMPT = `Mono FIELD公式オンラインストアのリモートMCPサーバー（v2.4.0）へ接続してスキルとして保存してください。
+- エンドポイント: https://mono-field.pages.dev/mcp (Streamable HTTP / JSON-RPC 2.0 / 2025-06-18・2025-03-26対応)
+- セッション手順: 最初に initialize を呼び出して Mcp-Session-Id を取得し、以降の全リクエストに付与してください（終了時 DELETE /mcp）
+- ツール（全10種・annotations/outputSchema/structuredContent対応）: catalog, product, rankings, reviews, coupon, order, orders_lookup, account, support, compliance
+- リソース（全3種）＋テンプレート（全2種）: monofield://store/guide, monofield://company/profile, monofield://compliance/safety, monofield://products/{productId}, monofield://safety/{noticeId}
+- プロンプト（全3種）: shop_assistant, product_advisor, order_support
+- 追加機能: logging/setLevel, completion/complete, resources/subscribe
+※orders_lookup（未認証時）は注文番号＋メール両方必須、account はマイページ（/account）発行の Authorization: Bearer <token> 必須です（X-User-Email単独不可）。`;
 
 const MUSE_CODE_JSON = `{
-  "schema_version": 1,
+  "schema_version": 2,
   "mcp_servers": {
     "mono-field": {
       "transport": "streamable_http",
       "url": "https://mono-field.pages.dev/mcp",
+      "protocol_version": "2025-06-18",
       "mode": "optional"
     }
   }
 }`;
 
+const MCP_TOOLS_TABLE = [
+  { name: "catalog", desc: "全45商品検索・カテゴリ/ブランド絞込・価格/除外語検索・推薦/売上/評価/価格/新着順・カーソルページネーション（TSV/JSON）" },
+  { name: "product", desc: "商品詳細・バリエーション別価格/在庫・正規化仕様配列・PSE/技適/食品衛生法・お届け目安・関連商品・口コミ抜粋（reviewLimit単独指定可）" },
+  { name: "rankings", desc: "総合およびカテゴリー別売上ランキング（期間30d/90d/all/revenue/velocity・offset・シェア%・前週比・TSV/JSON）" },
+  { name: "reviews", desc: "口コミ一覧（星別・並び替え・購入確認/仕様/属性付きTSV）・レビュー投稿（URL/PII検知）・役に立ったトグル投票" },
+  { name: "coupon", desc: "クーポン検証（正の整数小計必須・ルール不適合は valid:false/isError:false・有効期限/最安代替候補付き）" },
+  { name: "order", desc: "冪等キー対応の注文確定（Luhn+AMEX15桁/Diners14桁検証・離島郵便番号送料・ポイント利用・オプトイン保存・1商品上限5個合算検証）" },
+  { name: "orders_lookup", desc: "注文照会（注文番号またはRMA番号＋メール2要素照合／Bearer認証・構造化items配列）・出荷前キャンセル（営業日14:00締切）・RMA申請（requestType必須・軽量応答）" },
+  { name: "account", desc: "Google連携アカウント管理（overview/wishlist/history/saved/preferences・Authorization: Bearer トークンまたはログインセッション必須）" },
+  { name: "support", desc: "トピック別情報（company/tokushoho/shipping/returns/warranty/points/payment/hours/privacy/security/accessibility/faq）・FAQ検索（faq_search）・問い合わせ・メルマガ登録/停止" },
+  { name: "compliance", desc: "製品安全告知一覧/詳細（safety_list/safety_detail）・安全報告（safety_report）・社外掲示板（board_*・ピン留め/公式/通報理由対応）" },
+];
+
+const MCP_RESOURCES_LIST = [
+  { uri: "monofield://store/guide", desc: "送料（割引後¥3,000以上全国無料）・営業日14:00締切・年末年始・ポイント・クーポン・Museモードガイド" },
+  { uri: "monofield://company/profile", desc: `会社概要・法人番号（${COMPANY.corporateNumber}）・登録番号（${COMPANY.invoiceNumber}）・三菱UFJ銀行渋谷明治通支店（店番470）` },
+  { uri: "monofield://compliance/safety", desc: "PSE・技適・食品衛生法の適合体制および公開中の安全告知一覧（リコール0件）" },
+  { uri: "monofield://products/{productId}", desc: "【テンプレート】任意商品の仕様・バリエーション別価格/在庫JSON概要" },
+  { uri: "monofield://safety/{noticeId}", desc: "【テンプレート】個別安全告知（例：SAF-2026-001）の全文テキスト" },
+];
+
+const MCP_PROMPTS_LIST = [
+  { name: "shop_assistant", desc: "低トークン商品比較・合計金額/ポイント/配送日最終確認用ショッピングアシスタント" },
+  { name: "product_advisor", desc: "指定商品の仕様・バリエーション別価格/在庫・法令適合・口コミ分析テンプレート" },
+  { name: "order_support", desc: "2要素照合を前提とした配送追跡・営業日14:00キャンセル・RMA返品保証サポートテンプレート" },
+];
+
 const SAMPLE_CALLS: Array<{ label: string; method: string; params?: Record<string, unknown> }> = [
-  { label: "tools/list（全10ツール定義・軽量確認）", method: "tools/list" },
-  { label: "catalog（上位5商品・TSV低トークン）", method: "tools/call", params: { name: "catalog", arguments: { limit: 5, sort: "ranking" } } },
-  { label: "rankings（総合売上TOP5）", method: "tools/call", params: { name: "rankings", arguments: { limit: 5 } } },
-  { label: "compliance（製品安全・リコール照会）", method: "tools/call", params: { name: "compliance", arguments: { action: "safety_list" } } },
-  { label: "compliance（社外掲示板スレッド一覧）", method: "tools/call", params: { name: "compliance", arguments: { action: "board_list", limit: 5 } } },
-  { label: "resources/read（ストア規約ダイジェスト）", method: "resources/read", params: { uri: "monofield://store/guide" } },
+  { label: "tools/list（全10ツール）", method: "tools/list" },
+  { label: "resources/list（全3リソース）", method: "resources/list" },
+  { label: "resources/templates/list（2種）", method: "resources/templates/list" },
+  { label: "prompts/list（全3プロンプト）", method: "prompts/list" },
+  { label: "catalog（上位5商品・TSV）", method: "tools/call", params: { name: "catalog", arguments: { limit: 5, sort: "recommended" } } },
+  { label: "support（FAQ検索：インボイス）", method: "tools/call", params: { name: "support", arguments: { action: "faq_search", q: "インボイス" } } },
+  { label: "resources/read（製品安全）", method: "resources/read", params: { uri: "monofield://compliance/safety" } },
 ];
 
 export function MuseAndMcpPage({ museMode, onToggleMuseMode, onNavigate }: MuseAndMcpPageProps) {
@@ -69,7 +102,17 @@ export function MuseAndMcpPage({ museMode, onToggleMuseMode, onNavigate }: MuseA
   return (
     <div className="container" style={{ paddingBottom: "4rem" }}>
       <nav className="breadcrumb" aria-label="パンくずリスト">
-        <button type="button" onClick={() => onNavigate("/")}>オンラインストア</button>
+        <a
+          href="/"
+          onClick={(e) => {
+            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+              e.preventDefault();
+              onNavigate("/");
+            }
+          }}
+        >
+          オンラインストア
+        </a>
         <span aria-hidden="true">/</span>
         <span aria-current="page" style={{ color: "var(--ink-primary)", fontWeight: 700 }}>
           Museモード・低トークンMCP接続ガイド
@@ -79,12 +122,12 @@ export function MuseAndMcpPage({ museMode, onToggleMuseMode, onNavigate }: MuseA
       <header className="ec-panel" style={{ marginBottom: "1.5rem" }}>
         <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "flex-start", gap: "1rem" }}>
           <div>
-            <div className="eyebrow">META MUSE OPTIMIZATION &amp; REMOTE MCP SERVER</div>
+            <div className="eyebrow">META MUSE OPTIMIZATION &amp; REMOTE MCP SERVER v2.4.0</div>
             <h1 className="section-title" style={{ marginTop: "0.2rem" }}>
               Museモード &amp; 全機能対応・低トークンMCPサーバー
             </h1>
             <p style={{ maxWidth: "74ch", margin: "0.45rem 0 0", fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.8 }}>
-              Meta社のパーソナルAIエージェント「Muse」（Muse Secure VM / Sentinel / ブラウザサブエージェント / Muse Code）の動作環境および各種制約（2026年12月時点）に完全最適化した、超軽量ブラウザ操作UI「Museモード」と、全ストア機能を最小トークンで直接操作できるリモートMCPサーバーを提供しています。
+              AIエージェントおよび軽量環境向けに最適化した「Museモード（?muse=1）」と、MCP Streamable HTTP（JSON-RPC 2.0 / 2025-06-18・2025-03-26準拠）リモートMCPサーバーを提供しています。全10ツール・3リソース・2テンプレート・3プロンプト・logging/completion仕様は実サーバーと完全一致しています。
             </p>
           </div>
           <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap" }}>
@@ -100,50 +143,59 @@ export function MuseAndMcpPage({ museMode, onToggleMuseMode, onNavigate }: MuseA
         </div>
       </header>
 
-      {/* Meta Muse Constraints Matrix -> How Mono FIELD Solves Each */}
       <section className="ec-panel" style={{ marginBottom: "1.5rem" }}>
         <h2 style={{ fontSize: "16px", fontWeight: 700, margin: "0 0 0.8rem" }}>
-          Meta Muse（2026年12月時点）の動作環境・制約に対する最適化設計
+          実装済み MCP v2.4.0 仕様一覧（10ツール・3リソース・2テンプレート・3プロンプト）
         </h2>
-        <div className="table-wrapper" tabIndex={0} role="region" aria-label="Meta Muse制約と最適化対応表">
+        <div className="table-wrapper" tabIndex={0} role="region" aria-label="MCPツール一覧" style={{ marginBottom: "1rem" }}>
           <table className="data-table responsive-stack">
             <thead>
               <tr>
-                <th style={{ width: "26%" }}>Muse 環境・制約要因</th>
-                <th style={{ width: "36%" }}>確認された仕様・ボトルネック</th>
-                <th>Mono FIELD 側の最適化実装</th>
+                <th style={{ width: "22%" }}>ツール名</th>
+                <th>機能・セキュリティ仕様</th>
               </tr>
             </thead>
             <tbody>
-              <tr>
-                <th>ブラウザサブエージェント制約</th>
-                <td data-label="仕様・ボトルネック">生DOMではなく<strong>アクセシビリティツリーのみ</strong>を参照し、ページ内での任意JavaScript実行が不可。深いネストやモーダル遷移でトークン肥大・DOMデタッチが発生。</td>
-                <td data-label="最適化実装"><strong>Museモード</strong>ではネイティブHTML要素（table/form/button/label）のみのフラット構造・10件ページ分割・<strong>1画面完結フラット決済フォーム</strong>を提供し、A11yノード数を約90%削減。</td>
-              </tr>
-              <tr>
-                <th>週次Museトークン枠・視覚コスト</th>
-                <td data-label="仕様・ボトルネック">無料枠制限／Power 5億トークン・週。スクリーンショット＋大量商品カードの巡回はAPI呼び出し比で10〜30倍のトークンを消費。</td>
-                <td data-label="最適化実装">Museモードは<strong>デフォルト画像非表示・Webフォント無効・アニメーションゼロ</strong>。さらにMCPサーバーは<strong>TSV圧縮出力</strong>（既定limit=10）で従来REST/HTML比80%以上のトークンを削減。</td>
-              </tr>
-              <tr>
-                <th>Sentinel 通信監査・2MiB/時制限</th>
-                <td data-label="仕様・ボトルネック">2vCPU/8GBクラウドVM上の<code>hatch-sentinel</code>が全通信を監視。同一ドメイン2MiB/時超過・Base64・高エントロピー文字列で追加審査／承認プロンプトが発生。</td>
-                <td data-label="最適化実装">全応答を数KB以下のプレーンテキスト／軽量JSONに抑制。Base64やトラッキング文字列を排除し、GET読取系（<code>/llms.txt</code>・<code>/.well-known/mcp.json</code>）と明確なエラーメッセージを整備。</td>
-              </tr>
-              <tr>
-                <th>クラウドVM実行（localhost不可）</th>
-                <td data-label="仕様・ボトルネック">Web/スマホ/Mac/Windows（2026年12月公開）いずれのアプリからでも本体はMetaクラウドVMで動作するためローカルMCPには接続不可。</td>
-                <td data-label="最適化実装">公開HTTPS（<code>https://mono-field.pages.dev/mcp</code>）で<strong>Streamable HTTP MCP</strong>を常時稼働。認証不要でカスタムコネクター／Muse Codeから1メッセージで即接続可能。</td>
-              </tr>
+              {MCP_TOOLS_TABLE.map((t) => (
+                <tr key={t.name}>
+                  <th className="mono">{t.name}</th>
+                  <td data-label="機能・仕様">{t.desc}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
+
+        <div className="desk-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
+          <div className="desk-card">
+            <h3 style={{ margin: "0 0 0.5rem", fontSize: "14px" }}>Resources &amp; Templates</h3>
+            <ul style={{ margin: 0, paddingLeft: "1.1rem", fontSize: "12.5px", lineHeight: 1.75 }}>
+              {MCP_RESOURCES_LIST.map((r) => (
+                <li key={r.uri}>
+                  <code className="mono">{r.uri}</code>：{r.desc}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="desk-card">
+            <h3 style={{ margin: "0 0 0.5rem", fontSize: "14px" }}>Prompts &amp; Protocol Capabilities</h3>
+            <ul style={{ margin: 0, paddingLeft: "1.1rem", fontSize: "12.5px", lineHeight: 1.75 }}>
+              {MCP_PROMPTS_LIST.map((p) => (
+                <li key={p.name}>
+                  <code className="mono">{p.name}</code>：{p.desc}
+                </li>
+              ))}
+              <li>
+                <code className="mono">logging/setLevel</code>・<code className="mono">completion/complete</code>・<code className="mono">resources/subscribe</code> 対応
+              </li>
+            </ul>
+          </div>
+        </div>
       </section>
 
-      {/* MCP Connection Configs */}
       <section className="ec-panel" style={{ marginBottom: "1.5rem" }}>
         <h2 style={{ fontSize: "16px", fontWeight: 700, margin: "0 0 0.75rem" }}>
-          Mono FIELD リモートMCPサーバー接続情報（全10ツール＝全機能操作対応）
+          Mono FIELD リモートMCPサーバー接続情報
         </h2>
         <div className="desk-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", marginBottom: "1rem" }}>
           <div className="desk-card">
@@ -152,7 +204,9 @@ export function MuseAndMcpPage({ museMode, onToggleMuseMode, onNavigate }: MuseA
               {MCP_ENDPOINT}
             </div>
             <div style={{ fontSize: "12px", color: "var(--ink-secondary)", lineHeight: 1.7 }}>
-              プロトコル：MCP Streamable HTTP (JSON-RPC 2.0 / 2025-03-26)
+              プロトコル：MCP Streamable HTTP (JSON-RPC 2.0 / 2025-06-18, 2025-03-26)
+              <br />
+              セッション管理：initialize → Mcp-Session-Id → DELETE /mcp
               <br />
               エージェント案内：<a href="/llms.txt" target="_blank" rel="noreferrer" className="mono">/llms.txt</a> ／{" "}
               <a href="/.well-known/mcp.json" target="_blank" rel="noreferrer" className="mono">/.well-known/mcp.json</a>
@@ -165,14 +219,14 @@ export function MuseAndMcpPage({ museMode, onToggleMuseMode, onNavigate }: MuseA
               style={{ marginTop: "0.7rem" }}
               onClick={() => copyText("url", MCP_ENDPOINT)}
             >
-              {copied === "url" ? "コピーしました" : "MCP URLをコピー"}
+              {copied === "url" ? "コピーしました ✓" : "MCP URLをコピー"}
             </button>
           </div>
 
           <div className="desk-card">
-            <div className="eyebrow">MUSE APP — 1メッセージ導入プロンプト</div>
+            <div className="eyebrow">MUSE APP — 導入プロンプト</div>
             <p style={{ fontSize: "12px", color: "var(--ink-muted)", margin: "0.3rem 0 0.5rem" }}>
-              Meta Museのチャット欄にそのまま貼り付けるだけでカスタムコネクター＋スキル化されます。
+              クライアントのカスタムコネクター設定にそのまま利用できます。
             </p>
             <pre className="mcp-code-box">{MUSE_CHAT_PROMPT}</pre>
             <button
@@ -181,7 +235,7 @@ export function MuseAndMcpPage({ museMode, onToggleMuseMode, onNavigate }: MuseA
               style={{ marginTop: "0.55rem" }}
               onClick={() => copyText("prompt", MUSE_CHAT_PROMPT)}
             >
-              {copied === "prompt" ? "コピーしました" : "プロンプトをコピー"}
+              {copied === "prompt" ? "コピーしました ✓" : "プロンプトをコピー"}
             </button>
           </div>
 
@@ -197,15 +251,14 @@ export function MuseAndMcpPage({ museMode, onToggleMuseMode, onNavigate }: MuseA
               style={{ marginTop: "0.55rem" }}
               onClick={() => copyText("json", MUSE_CODE_JSON)}
             >
-              {copied === "json" ? "コピーしました" : "settings.jsonをコピー"}
+              {copied === "json" ? "コピーしました ✓" : "settings.jsonをコピー"}
             </button>
           </div>
         </div>
 
-        {/* Live MCP Tool Tester */}
         <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: "1rem" }}>
           <h3 style={{ fontSize: "14.5px", fontWeight: 700, margin: "0 0 0.55rem" }}>
-            MCP ライブ疎通・トークン消費量テスト（本番 `/mcp` を直接呼び出し）
+            MCP ライブ疎通・トークン消費量チェック
           </h3>
           <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem", marginBottom: "0.85rem" }}>
             {SAMPLE_CALLS.map((s) => (

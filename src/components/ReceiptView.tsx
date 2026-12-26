@@ -49,7 +49,6 @@ export function ReceiptView({
   onNavigate,
 }: ReceiptViewProps) {
   const [order, setOrder] = useState<OrderRecord>(initialOrder);
-  // Keep local state in sync when parent passes a fresh order prop
   if (
     initialOrder.orderNumber !== order.orderNumber ||
     initialOrder.updatedAt !== order.updatedAt ||
@@ -57,6 +56,11 @@ export function ReceiptView({
   ) {
     setOrder(initialOrder);
   }
+
+  // Customizable receipt fields (for printing qualified invoice)
+  const [receiptAddressee, setReceiptAddressee] = useState(`${order.customer.name} 様`);
+  const [receiptPurpose, setReceiptPurpose] = useState("お品代として（オンラインストア購入分）");
+  const [isReissue, setIsReissue] = useState(false);
 
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState("注文内容（商品・数量・お支払い方法）を変更するため");
@@ -75,14 +79,26 @@ export function ReceiptView({
   const stageIdx = getStageIndex(order.status);
   const isCancelled = order.status === "cancelled";
   const isRefunded = order.status === "refunded";
+  const isUnpaidPending =
+    order.status === "awaiting_konbini" ||
+    order.status === "awaiting_bank_transfer" ||
+    order.status === "awaiting_payment" ||
+    order.paymentStatus === "pending";
   const isCancellable = [
     "awaiting_payment",
     "awaiting_bank_transfer",
     "awaiting_konbini",
     "paid",
   ].includes(order.status);
-  const isRmaEligible = !isCancelled && !order.status.startsWith("awaiting_");
-  const shippingForecast = getJstShippingForecast(order.customer.prefecture);
+  // Strict commercial policy: RMA return/warranty requests only on shipped or delivered orders
+  const isRmaEligible = order.status === "shipped" || order.status === "delivered";
+  const shippingForecast = getJstShippingForecast(order.customer.prefecture, order.customer.postalCode);
+
+  const taxIncluded = order.taxIncluded ?? Math.floor((order.total * 10) / 110);
+  const taxExcluded = Math.max(0, order.total - taxIncluded);
+  const pointsUsed = Number(order.pointsUsed || 0);
+  const invoiceNo = `INV-${order.orderNumber}`;
+  const issueDateStr = formatJapaneseDate(new Date().toISOString());
 
   const handleConfirmCancel = async (e: FormEvent) => {
     e.preventDefault();
@@ -137,36 +153,107 @@ export function ReceiptView({
     ? `https://toi.kuronekoyamato.co.jp/cgi-bin/tneko?number01=${trackingDigits}`
     : "";
 
-  const statusBg = isCancelled || isRefunded
-    ? "#fef2f2"
-    : order.status === "delivered" || order.status === "shipped"
-      ? "var(--accent-moss-soft)"
-      : order.status.startsWith("awaiting_")
-        ? "var(--accent-amber-soft)"
-        : "#eef6ff";
+  const statusBg =
+    isCancelled || isRefunded
+      ? "#fef2f2"
+      : order.status === "delivered" || order.status === "shipped"
+        ? "var(--accent-moss-soft)"
+        : order.status.startsWith("awaiting_")
+          ? "var(--accent-amber-soft)"
+          : "#eef6ff";
 
   return (
     <div className="receipt-sheet printable-receipt">
       <div className="receipt-header">
         <div>
-          <div className="eyebrow">QUALIFIED INVOICE &amp; ORDER FULFILLMENT</div>
-          <h2 style={{ margin: "0.2rem 0 0", fontSize: "20px", fontWeight: 600 }}>
-            ご注文確認書 兼 適格簡易請求書（領収書）
+          <div className="eyebrow">
+            {isUnpaidPending ? "ORDER CONFIRMATION (PAYMENT PENDING)" : "QUALIFIED INVOICE & RECEIPT"}
+          </div>
+          <h2 style={{ margin: "0.2rem 0 0", fontSize: "20px", fontWeight: 700 }}>
+            {isUnpaidPending ? "ご注文確認書（お支払い待ち）" : "領収書 兼 適格請求書（インボイス）"}
+            {isReissue && !isUnpaidPending && (
+              <span className="ec-badge" style={{ marginLeft: "0.55rem", verticalAlign: "middle" }}>
+                再発行
+              </span>
+            )}
           </h2>
-          <p style={{ margin: "0.3rem 0 0", fontSize: "12.5px", color: "var(--ink-muted)" }}>
-            ご注文番号：<strong className="mono" style={{ color: "var(--ink-primary)" }}>{order.orderNumber}</strong>
-            {" ／ "}
+          <p style={{ margin: "0.35rem 0 0", fontSize: "12.5px", color: "var(--ink-secondary)", lineHeight: 1.7 }}>
+            ご注文番号：<strong className="mono">{order.orderNumber}</strong>
+            {!isUnpaidPending && (
+              <>
+                {" ／ "}請求書番号：<span className="mono">{invoiceNo}</span>
+              </>
+            )}
+            <br />
             受付日時：<span className="mono">{formatJapaneseDateTime(order.createdAt)}</span>
+            {!isUnpaidPending && (
+              <>
+                {" ／ "}発行日：<span className="mono">{issueDateStr}</span>
+                {order.paidAt && (
+                  <>
+                    {" ／ "}領収日（支払日）：<span className="mono">{formatJapaneseDate(order.paidAt)}</span>
+                  </>
+                )}
+              </>
+            )}
           </p>
+          {!isUnpaidPending && !isCancelled && (
+            <div style={{ marginTop: "0.55rem", fontSize: "13px", lineHeight: 1.65 }}>
+              <div>
+                <strong>宛名：</strong>
+                <span>{receiptAddressee}</span>
+              </div>
+              <div>
+                <strong>但し書き：</strong>
+                <span>{receiptPurpose}</span>
+              </div>
+            </div>
+          )}
         </div>
 
-        <div style={{ textAlign: "right", fontSize: "12px", lineHeight: 1.7 }}>
+        <div style={{ textAlign: "right", fontSize: "12px", lineHeight: 1.75 }}>
           <strong style={{ fontSize: "13.5px" }}>{COMPANY.legalName}</strong>
           <div>{COMPANY.hq.postal} {COMPANY.hq.address}</div>
-          <div>登録番号：<span className="mono">{COMPANY.invoiceNumber}</span></div>
+          <div>適格請求書発行事業者登録番号：<span className="mono">{COMPANY.invoiceNumber}</span></div>
+          <div>法人番号：<span className="mono">{COMPANY.corporateNumber}</span></div>
           <div>TEL：<span className="mono">{COMPANY.contact.supportPhone}</span></div>
         </div>
       </div>
+
+      {/* Editable Receipt Customization Controls (Screen-Only, Paid Orders Only) */}
+      {showPrintButton && !isUnpaidPending && !isCancelled && (
+        <div className="receipt-edit-bar no-print">
+          <div className="field">
+            <label htmlFor={`rcpt-to-${order.orderNumber}`}>領収書 宛名</label>
+            <input
+              id={`rcpt-to-${order.orderNumber}`}
+              type="text"
+              value={receiptAddressee}
+              onChange={(e) => setReceiptAddressee(e.target.value)}
+              maxLength={80}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`rcpt-for-${order.orderNumber}`}>但し書き</label>
+            <input
+              id={`rcpt-for-${order.orderNumber}`}
+              type="text"
+              value={receiptPurpose}
+              onChange={(e) => setReceiptPurpose(e.target.value)}
+              maxLength={80}
+            />
+          </div>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontSize: "12px", cursor: "pointer", paddingBottom: "0.4rem" }}>
+            <input
+              type="checkbox"
+              checked={isReissue}
+              onChange={(e) => setIsReissue(e.target.checked)}
+              style={{ width: "auto" }}
+            />
+            再発行表記を印字
+          </label>
+        </div>
+      )}
 
       {/* Status Header Banner */}
       <div
@@ -212,10 +299,7 @@ export function ReceiptView({
             const isDone = stageIdx > idx;
             const isActive = stageIdx === idx;
             return (
-              <div
-                key={st.key}
-                className={`order-step ${isDone ? "done" : ""} ${isActive ? "active" : ""}`}
-              >
+              <div key={st.key} className={`order-step ${isDone ? "done" : ""} ${isActive ? "active" : ""}`}>
                 <div className="order-step-dot">{isDone ? "✓" : idx + 1}</div>
                 <div className="order-step-label">{st.label}</div>
               </div>
@@ -224,7 +308,7 @@ export function ReceiptView({
         </div>
       )}
 
-      {/* Tracking Box (when shipped / delivered) */}
+      {/* Tracking Box */}
       {order.trackingNumber && (
         <div className="tracking-box no-print">
           <div>
@@ -240,28 +324,22 @@ export function ReceiptView({
             </div>
           </div>
           {yamatoTrackUrl && (
-            <a
-              href={yamatoTrackUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn btn-secondary btn-sm"
-            >
+            <a href={yamatoTrackUrl} target="_blank" rel="noopener noreferrer" className="btn btn-secondary btn-sm">
               ヤマト運輸で配送状況を確認 &rsaquo;
             </a>
           )}
         </div>
       )}
 
-      {/* Feedback Banner */}
       {actionMsg && (
-        <div className={`alert-box ${actionMsg.type} no-print`} style={{ marginBottom: "1rem" }}>
+        <div className={`alert-box ${actionMsg.type} no-print`} role="status" style={{ marginBottom: "1rem" }}>
           {actionMsg.text}
         </div>
       )}
 
-      {/* Payment-specific detailed instructions / confirmation */}
+      {/* Payment Details */}
       <div className="bank-info-box" style={{ marginBottom: "1.25rem" }}>
-        <div style={{ fontWeight: 600, marginBottom: "0.55rem", fontSize: "13.5px" }}>
+        <div style={{ fontWeight: 700, marginBottom: "0.55rem", fontSize: "13.5px" }}>
           お支払い方法：{order.paymentMethodLabel}
         </div>
 
@@ -281,7 +359,7 @@ export function ReceiptView({
                 ? "決済取消済（返金手続き完了）"
                 : order.shippedAt
                   ? `決済確定済（${formatJapaneseDateTime(order.shippedAt)} 出荷完了）`
-                  : `決済承認済（${shippingForecast.shipHeadline}／${shippingForecast.arrivalRangeLabel}）`}
+                  : `決済承認済（${order.estimatedDeliveryRange || `${shippingForecast.shipHeadline}／${shippingForecast.arrivalRangeLabel}`}）`}
             </dd>
           </dl>
         )}
@@ -298,7 +376,7 @@ export function ReceiptView({
                 ? "PayPay決済取消済"
                 : order.shippedAt
                   ? `決済完了（${formatJapaneseDateTime(order.shippedAt)} 出荷完了）`
-                  : `決済完了（${shippingForecast.shipHeadline}／${shippingForecast.arrivalRangeLabel}）`}
+                  : `決済完了（${order.estimatedDeliveryRange || `${shippingForecast.shipHeadline}／${shippingForecast.arrivalRangeLabel}`}）`}
             </dd>
           </dl>
         )}
@@ -312,23 +390,23 @@ export function ReceiptView({
                   ? "キャンセル済みのため、お振込みは不要です。"
                   : (
                     <>
-                      下記のお振込先口座へ、<strong className="mono">{formatJapaneseDate(String(pd.dueDate || ""))}</strong> までにお振込みをお願いいたします。ご入金確認後、1〜2営業日以内に出荷いたします（振込手数料はお客様ご負担となります）。
+                      下記のお振込先口座へ、<strong className="mono">{formatJapaneseDate(String(pd.dueDate || order.paymentDueAt || ""))}</strong> までにお振込みください（営業日14:00までの着金確認で当日出荷／振込手数料お客様負担）。
                     </>
                   )}
             </p>
             <dl>
               <dt>金融機関名</dt>
-              <dd>{String(pd.bankName)}（金融機関コード：{String(pd.bankCode)}）</dd>
+              <dd>{String(pd.bankName || COMPANY.bankTransfer.bankName)}（コード：{String(pd.bankCode || COMPANY.bankTransfer.bankCode)}）</dd>
               <dt>支店名</dt>
-              <dd>{String(pd.branchName)}（支店コード：{String(pd.branchCode)}）</dd>
+              <dd>{String(pd.branchName || COMPANY.bankTransfer.branchName)}（店番：{String(pd.branchCode || COMPANY.bankTransfer.branchCode)}）</dd>
               <dt>口座種別・番号</dt>
-              <dd className="mono">{String(pd.accountType)} {String(pd.accountNumber)}</dd>
+              <dd className="mono">{String(pd.accountType || COMPANY.bankTransfer.accountType)} {String(pd.accountNumber || COMPANY.bankTransfer.accountNumber)}</dd>
               <dt>口座名義</dt>
-              <dd>{String(pd.accountHolder)}（{String(pd.accountHolderFull)}）</dd>
+              <dd>{String(pd.accountHolder || COMPANY.bankTransfer.accountHolderKana)}（{String(pd.accountHolderFull || COMPANY.bankTransfer.accountHolderFull)}）</dd>
               <dt>お振込金額</dt>
               <dd className="mono">{formatYen(order.total)}</dd>
               <dt>推奨ご依頼人名</dt>
-              <dd className="mono">{String(pd.transferReference)}</dd>
+              <dd className="mono">{String(pd.transferReference || "")}</dd>
             </dl>
           </>
         )}
@@ -342,7 +420,7 @@ export function ReceiptView({
                   ? "キャンセル済みのため、店頭でのお支払いは不要です。"
                   : (
                     <>
-                      <strong>{String(pd.storeName)}</strong> 店頭レジまたはマルチメディア端末にて、<strong className="mono">{formatJapaneseDate(String(pd.dueDate || ""))}</strong> までにお支払いください。
+                      <strong>{String(pd.storeName)}</strong> 店頭レジまたは端末にて、<strong className="mono">{formatJapaneseDate(String(pd.dueDate || order.paymentDueAt || ""))} 23:59</strong> までにお支払いください。
                     </>
                   )}
             </p>
@@ -354,9 +432,9 @@ export function ReceiptView({
               <dt>確認番号</dt>
               <dd className="mono">{String(pd.confirmationNumber)}</dd>
               <dt>お支払い金額</dt>
-              <dd className="mono">{formatYen(order.total)}（コンビニ決済手数料 ¥220 税込を含む）</dd>
+              <dd className="mono">{formatYen(order.total)}（コンビニ決済手数料 ¥220 税込含む）</dd>
               <dt>お支払い期限</dt>
-              <dd className="mono">{formatJapaneseDate(String(pd.dueDate || ""))} 23:59</dd>
+              <dd className="mono">{formatJapaneseDate(String(pd.dueDate || order.paymentDueAt || ""))} 23:59</dd>
             </dl>
           </>
         )}
@@ -365,7 +443,7 @@ export function ReceiptView({
       {/* Customer & Delivery Info */}
       <div className="form-grid" style={{ marginBottom: "1.25rem", fontSize: "13px" }}>
         <div style={{ border: "1px solid var(--border-hairline)", padding: "0.9rem 1rem" }}>
-          <div style={{ fontSize: "11.5px", color: "var(--ink-muted)", marginBottom: "0.3rem" }}>お届け先・宛名</div>
+          <div style={{ fontSize: "11.5px", color: "var(--ink-muted)", marginBottom: "0.3rem" }}>お届け先</div>
           <strong>{order.customer.name} 様</strong>
           {order.customer.kana && (
             <span style={{ fontSize: "11.5px", color: "var(--ink-muted)", marginLeft: "0.45rem" }}>
@@ -383,15 +461,23 @@ export function ReceiptView({
         </div>
 
         <div style={{ border: "1px solid var(--border-hairline)", padding: "0.9rem 1rem" }}>
-          <div style={{ fontSize: "11.5px", color: "var(--ink-muted)", marginBottom: "0.3rem" }}>配送条件</div>
+          <div style={{ fontSize: "11.5px", color: "var(--ink-muted)", marginBottom: "0.3rem" }}>配送・出荷条件</div>
           <div style={{ color: "var(--ink-secondary)", lineHeight: 1.75 }}>
             配送業者：{order.carrier || "ヤマト運輸 宅急便"}
             <br />
-            希望お届け日：{order.delivery.date ? formatJapaneseDate(order.delivery.date) : `指定なし（最短 ${shippingForecast.shipDateLabel} 出荷予定）`}
+            出荷予定：{order.estimatedShipDate ? formatJapaneseDate(order.estimatedShipDate) : shippingForecast.shipDateLabel}
+            <br />
+            希望お届け日：{order.delivery.date ? formatJapaneseDate(order.delivery.date) : `指定なし（${order.estimatedDeliveryRange || shippingForecast.arrivalRangeLabel}）`}
             <br />
             希望時間帯：{order.delivery.time}
             <br />
-            ギフト化粧箱：{order.delivery.giftWrapping ? "あり（オリジナル化粧箱 +¥550）" : "なし（標準梱包）"}
+            ギフト梱包：{order.delivery.giftWrapping ? `${order.delivery.giftStyle || "有料ギフト包装"}（+¥550）` : "なし（標準梱包）"}
+            {order.delivery.giftWrapping && order.delivery.giftMessage && (
+              <>
+                <br />
+                メッセージ：{order.delivery.giftMessage}
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -401,7 +487,7 @@ export function ReceiptView({
         <table className="data-table">
           <thead>
             <tr>
-              <th>商品名 / 仕様</th>
+              <th>商品名 / 仕様（標準税率10%対象）</th>
               <th>単価（税込）</th>
               <th>数量</th>
               <th style={{ textAlign: "right" }}>金額（税込）</th>
@@ -427,10 +513,10 @@ export function ReceiptView({
         </table>
       </div>
 
-      {/* Totals */}
-      <div className="summary-lines" style={{ maxWidth: "340px", marginLeft: "auto" }}>
+      {/* Totals & Qualified Invoice Tax Breakdown */}
+      <div className="summary-lines" style={{ maxWidth: "380px", marginLeft: "auto" }}>
         <div className="summary-line">
-          <span>商品小計（10%対象）</span>
+          <span>商品小計（税込・10%対象）</span>
           <span className="mono">{formatYen(order.subtotal)}</span>
         </div>
         {order.discount > 0 && (
@@ -439,13 +525,19 @@ export function ReceiptView({
             <span className="mono">−{formatYen(order.discount)}</span>
           </div>
         )}
+        {pointsUsed > 0 && (
+          <div className="summary-line discount">
+            <span>ポイント利用</span>
+            <span className="mono">−{formatYen(pointsUsed)}</span>
+          </div>
+        )}
         <div className="summary-line">
           <span>配送料</span>
           <span className="mono">{order.shippingFee === 0 ? "無料" : formatYen(order.shippingFee)}</span>
         </div>
         {order.giftFee > 0 && (
           <div className="summary-line">
-            <span>ギフト化粧箱梱包料</span>
+            <span>ギフト梱包料</span>
             <span className="mono">{formatYen(order.giftFee)}</span>
           </div>
         )}
@@ -459,19 +551,34 @@ export function ReceiptView({
           <span>合計金額（税込）</span>
           <span className="mono">{formatYen(order.total)}</span>
         </div>
-        <div className="summary-line" style={{ fontSize: "11.5px", color: "var(--ink-muted)" }}>
-          <span>（内 消費税等 10%対象額）</span>
-          <span className="mono">{formatYen(order.taxIncluded)}</span>
+        <div className="summary-line" style={{ fontSize: "11.5px", color: "var(--ink-secondary)" }}>
+          <span>10%対象 税抜金額 / 内消費税等（10%）</span>
+          <span className="mono">
+            {formatYen(taxExcluded)} / {formatYen(taxIncluded)}
+          </span>
         </div>
-        <div className="summary-line" style={{ fontSize: "12px", color: isCancelled ? "var(--ink-muted)" : "var(--accent-moss)", fontWeight: 600 }}>
-          <span>{isCancelled ? "付与ポイント（キャンセルにより取消済）" : "付与ポイント（50円につき1pt）"}</span>
+        <div
+          className="summary-line"
+          style={{
+            fontSize: "12px",
+            color: isCancelled ? "var(--ink-muted)" : "var(--accent-moss)",
+            fontWeight: 600,
+          }}
+        >
+          <span>
+            {isCancelled
+              ? "付与ポイント（キャンセルにより取消済）"
+              : isUnpaidPending
+                ? "付与予定ポイント（ご入金確認後に確定）"
+                : "付与ポイント（50円=1pt）"}
+          </span>
           <span className="mono">
             {isCancelled ? "0 pt" : `+${order.pointsEarned.toLocaleString("ja-JP")} pt`}
           </span>
         </div>
       </div>
 
-      {/* Post-Order Customer Action Center: Cancel / RMA Return & Warranty / Support Inquiry */}
+      {/* Post-Order Customer Action Center */}
       <div className="post-order-actions no-print">
         <div style={{ fontSize: "12.5px", fontWeight: 700, marginBottom: "0.55rem" }}>
           ご注文後のお手続き・アフターサポート
@@ -487,7 +594,7 @@ export function ReceiptView({
                 setRmaOpen(false);
               }}
             >
-              {cancelOpen ? "キャンセルフォームを閉じる" : "出荷前キャンセルを申請する"}
+              {cancelOpen ? "キャンセルフォームを閉じる" : isUnpaidPending ? "ご注文を取り消す（未入金キャンセル）" : "出荷前キャンセルを申請する"}
             </button>
           )}
           {isRmaEligible && (
@@ -502,6 +609,11 @@ export function ReceiptView({
               {rmaOpen ? "返品・保証申請を閉じる" : "返品・交換・1年間保証を申請する（RMA）"}
             </button>
           )}
+          {!isRmaEligible && !isCancelled && !isUnpaidPending && (
+            <span style={{ fontSize: "12px", color: "var(--ink-muted)", alignSelf: "center" }}>
+              ※返品・交換申請（RMA）は商品出荷・到着後に受付可能となります。
+            </span>
+          )}
           {onNavigate && (
             <button
               type="button"
@@ -512,19 +624,23 @@ export function ReceiptView({
                 )
               }
             >
-              この注文についてオペレーターへ問い合わせる &rsaquo;
+              この注文について問い合わせる &rsaquo;
             </button>
           )}
         </div>
 
-        {/* Inline Self-Cancel Confirmation Panel */}
+        {/* Cancel Panel */}
         {cancelOpen && isCancellable && (
           <form onSubmit={handleConfirmCancel} className="rma-box" style={{ marginTop: "0.85rem", borderColor: "#f0b4a8", background: "#fff8f6" }}>
-            <h4 style={{ margin: "0 0 0.45rem", fontSize: "13.5px", color: "#b12704" }}>
-              発送前キャンセル手続き（在庫戻入・即時決済取消／ご返金）
-            </h4>
+            <h3 style={{ margin: "0 0 0.45rem", fontSize: "13.5px", color: "#b12704" }}>
+              {isUnpaidPending
+                ? "未入金ご注文の取消手続き（お支払い不要・在庫即時戻入）"
+                : "発送前キャンセル手続き（在庫戻入・即時決済取消／ご返金）"}
+            </h3>
             <p style={{ margin: "0 0 0.65rem", fontSize: "12.5px", color: "var(--ink-secondary)" }}>
-              現在は出荷手配前のため、オンラインで即時キャンセルが可能です。実行すると確保在庫が戻入され、決済取消およびキャンセル完了メールが送信されます。
+              {isUnpaidPending
+                ? "ご入金前のご注文を取り消します。実行後は振込・店頭支払いは不要となり、確保在庫と利用ポイントを即時戻入します。"
+                : "出荷手配前（当日出荷対象は営業日14:00まで／営業時間外注文は翌営業日14:00まで）のため、オンラインで即時キャンセル・決済取消・ポイント戻入を行います。"}
             </p>
             <div className="field" style={{ marginBottom: "0.75rem" }}>
               <label htmlFor={`cancel-reason-${order.orderNumber}`}>キャンセル理由</label>
@@ -550,14 +666,14 @@ export function ReceiptView({
           </form>
         )}
 
-        {/* Inline RMA Return / Exchange / 1-Year Warranty Portal */}
+        {/* RMA Panel */}
         {rmaOpen && isRmaEligible && (
           <form onSubmit={handleSubmitRma} className="rma-box" style={{ marginTop: "0.85rem" }}>
-            <h4 style={{ margin: "0 0 0.45rem", fontSize: "13.5px" }}>
+            <h3 style={{ margin: "0 0 0.45rem", fontSize: "13.5px" }}>
               返品・交換・1年間国内店舗保証 オンライン受付（RMA発行）
-            </h4>
+            </h3>
             <p style={{ margin: "0 0 0.7rem", fontSize: "12px", color: "var(--ink-secondary)" }}>
-              送信すると受付番号（RMA-YYYYMMDD-XXXX）が即時発行され、返送先・送料負担区分を明記した公式案内メールをご登録メール宛に送信します。
+              送信すると受付番号（RMA-YYYYMMDD-XXXXXX）が即時発行され、返送先・送料負担区分を明記したご案内メールを送信します。
             </p>
             <div className="form-grid" style={{ gap: "0.75rem" }}>
               <div className="field field-full">
@@ -567,10 +683,10 @@ export function ReceiptView({
                   value={rmaType}
                   onChange={(e) => setRmaType(e.target.value as typeof rmaType)}
                 >
-                  <option value="defect_exchange">初期不良・輸送破損による新品交換（到着後14日以内・当社送料負担）</option>
-                  <option value="defect_refund">初期不良・輸送破損による全額返金（到着後14日以内・当社送料負担）</option>
-                  <option value="customer_return">お客様都合による未開封・未使用品の返品（到着後30日以内・元払い）</option>
-                  <option value="warranty_1yr">1年間国内店舗保証（自然故障の無償交換／修理・当社送料負担）</option>
+                  <option value="defect_exchange">初期不良・輸送破損による新品交換（到着日含む14日以内・当社着払い）</option>
+                  <option value="defect_refund">初期不良・輸送破損による全額返金（到着日含む14日以内・当社着払い）</option>
+                  <option value="customer_return">お客様都合による未開封・未使用品の返品（到着日含む30日以内・元払い／初回送料等返金除外）</option>
+                  <option value="warranty_1yr">1年間国内店舗保証（到着日起算1年・自然故障の無償交換／修理・当社着払い）</option>
                 </select>
               </div>
               <div className="field field-full">
@@ -598,7 +714,7 @@ export function ReceiptView({
         )}
       </div>
 
-      {/* Existing RMA Requests & Linked Inquiries */}
+      {/* Existing RMA Requests */}
       {order.returnRequests && order.returnRequests.length > 0 && (
         <div className="no-print" style={{ marginTop: "1rem" }}>
           <div style={{ fontSize: "12.5px", fontWeight: 700, marginBottom: "0.45rem" }}>
@@ -627,61 +743,7 @@ export function ReceiptView({
         </div>
       )}
 
-      {order.inquiries && order.inquiries.length > 0 && (
-        <div className="no-print" style={{ marginTop: "1rem" }}>
-          <div style={{ fontSize: "12.5px", fontWeight: 700, marginBottom: "0.45rem" }}>
-            この注文に紐づくサポートお問い合わせ履歴
-          </div>
-          {order.inquiries.map((q) => (
-            <div key={q.ticketNumber} className="rma-box" style={{ marginBottom: "0.45rem", background: "#f8fafc" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", fontSize: "12.5px" }}>
-                <strong className="mono">{q.ticketNumber}（{q.category}）</strong>
-                <span className="ec-badge">
-                  {q.status === "resolved" ? "回答完了" : q.status === "in_progress" ? "担当確認中" : "受付済"}
-                </span>
-              </div>
-              <div style={{ fontSize: "12px", color: "var(--ink-secondary)", marginTop: "0.2rem" }}>{q.message}</div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Payment Ledger Summary */}
-      {order.transactions && order.transactions.length > 0 && (
-        <div className="no-print" style={{ marginTop: "1rem" }}>
-          <details>
-            <summary style={{ fontSize: "12.5px", fontWeight: 600, cursor: "pointer", color: "var(--ink-secondary)" }}>
-              決済・返金トランザクション履歴を表示（{order.transactions.length}件）
-            </summary>
-            <div className="table-wrapper" style={{ marginTop: "0.5rem" }}>
-              <table className="data-table" style={{ fontSize: "12px" }}>
-                <thead>
-                  <tr>
-                    <th>取引ID</th>
-                    <th>種別</th>
-                    <th>金額</th>
-                    <th>状態</th>
-                    <th>日時</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {order.transactions.map((t) => (
-                    <tr key={t.transactionId}>
-                      <td className="mono">{t.transactionId}</td>
-                      <td>{t.txnType}</td>
-                      <td className="mono">{formatYen(t.amount)}</td>
-                      <td>{t.status}</td>
-                      <td className="mono">{formatJapaneseDateTime(t.createdAt)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </details>
-        </div>
-      )}
-
-      {/* Official Dispatched Lifecycle Emails */}
+      {/* Official Lifecycle Emails */}
       {order.emails && order.emails.length > 0 && (
         <div className="no-print" style={{ marginTop: "1.4rem", borderTop: "1px solid var(--border-hairline)", paddingTop: "1.1rem" }}>
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "0.5rem", marginBottom: "0.7rem" }}>
@@ -708,7 +770,7 @@ export function ReceiptView({
                 <div className="accordion-body">
                   <div style={{ fontSize: "12px", color: "var(--ink-muted)", marginBottom: "0.6rem", lineHeight: 1.7 }}>
                     <div><strong>差出人 (From)：</strong>{em.fromAddress}</div>
-                    <div><strong>宛先 (To・購入時登録メール)：</strong><span className="mono">{em.toAddress}</span></div>
+                    <div><strong>宛先 (To)：</strong><span className="mono">{em.toAddress}</span></div>
                     <div><strong>件名 (Subject)：</strong>{em.subject}</div>
                     <div><strong>発行日時：</strong><span className="mono">{formatJapaneseDateTime(em.createdAt)}</span></div>
                   </div>
@@ -720,11 +782,17 @@ export function ReceiptView({
         </div>
       )}
 
-      {showPrintButton && (
-        <div className="no-print" style={{ marginTop: "1.4rem", display: "flex", justifyContent: "flex-end", gap: "0.75rem" }}>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => window.print()}>
-            適格請求書・領収書を印刷 / PDF保存
-          </button>
+      {showPrintButton && !isCancelled && (
+        <div className="no-print" style={{ marginTop: "1.4rem", display: "flex", justifyContent: "flex-end", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
+          {isUnpaidPending ? (
+            <span style={{ fontSize: "12px", color: "var(--ink-secondary)" }}>
+              ※適格請求書・領収書はご入金確認後に発行・印刷が可能となります。お支払いは上記案内に沿ってお手続きください。
+            </span>
+          ) : (
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => window.print()}>
+              領収書・適格請求書を印刷 / PDF保存
+            </button>
+          )}
         </div>
       )}
     </div>

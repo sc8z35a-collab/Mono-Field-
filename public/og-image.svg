@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#131921"/>
+  <rect x="64" y="64" width="1072" height="502" rx="20" fill="#1b2430" stroke="#334155" stroke-width="2"/>
+  <rect x="112" y="132" width="44" height="100" rx="8" fill="#FFFFFF"/>
+  <rect x="172" y="132" width="52" height="44" rx="8" fill="#FEBD69"/>
+  <rect x="172" y="188" width="52" height="44" rx="8" fill="#FFD814"/>
+  <text x="256" y="192" fill="#FFFFFF" font-family="sans-serif" font-size="68" font-weight="700">Mono FIELD</text>
+  <text x="256" y="236" fill="#FEBD69" font-family="sans-serif" font-size="24" font-weight="600">株式会社Mono FIELD 公式オンラインストア</text>
+  <text x="112" y="330" fill="#E2E8F0" font-family="sans-serif" font-size="34" font-weight="600">オーディオ・電源・PC周辺機器・生活家電・SHERA日用品</text>
+  <text x="112" y="392" fill="#94A3B8" font-family="sans-serif" font-size="24">実機テスト・PSE/技適/食品衛生法確認済みの定番アイテムを適正価格で全国発送</text>
+  <rect x="112" y="446" width="290" height="52" rx="8" fill="#067d62"/>
+  <text x="136" y="480" fill="#FFFFFF" font-family="sans-serif" font-size="22" font-weight="700">税込¥3,000以上で送料無料</text>
+  <rect x="424" y="446" width="250" height="52" rx="8" fill="#334155"/>
+  <text x="454" y="480" fill="#FEBD69" font-family="sans-serif" font-size="22" font-weight="700">50円 = 1pt 還元</text>
+  <rect x="696" y="446" width="320" height="52" rx="8" fill="#334155"/>
+  <text x="724" y="480" fill="#FFFFFF" font-family="sans-serif" font-size="22" font-weight="700">電気製品 1年間国内店舗保証</text>
+</svg>

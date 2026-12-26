@@ -1,5 +1,5 @@
 // Mono FIELD — Commercial Security Layer
-// Rate Limiting (D1 sliding window), CSRF Origin Enforcement, Strict Security Headers (Firebase-popup-safe), & Immutable Audit Logging
+// Rate Limiting (D1 sliding window), CSRF Origin Enforcement, Strict Security Headers, CORS Allowlist & Immutable Audit Logging
 
 export interface AuditEntry {
   actor: string;
@@ -15,20 +15,62 @@ export function getJstNow(offsetDays = 0): {
   isoDate: string;
   compact: string;
   isoTimestamp: string;
+  year: number;
+  month: number;
+  day: number;
+  dow: number;
+  mmdd: string;
 } {
   const jstMs = Date.now() + 9 * 60 * 60 * 1000 + offsetDays * 86400 * 1000;
   const d = new Date(jstMs);
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(d.getUTCDate()).padStart(2, "0");
+  const year = d.getUTCFullYear();
+  const month = d.getUTCMonth() + 1;
+  const day = d.getUTCDate();
+  const dow = d.getUTCDay();
+  const m = String(month).padStart(2, "0");
+  const dd = String(day).padStart(2, "0");
   const hh = String(d.getUTCHours()).padStart(2, "0");
   const mm = String(d.getUTCMinutes()).padStart(2, "0");
   const ss = String(d.getUTCSeconds()).padStart(2, "0");
   return {
-    isoDate: `${y}-${m}-${day}`,
-    compact: `${y}${m}${day}`,
-    isoTimestamp: `${y}-${m}-${day}T${hh}:${mm}:${ss}+09:00`,
+    isoDate: `${year}-${m}-${dd}`,
+    compact: `${year}${m}${dd}`,
+    isoTimestamp: `${year}-${m}-${dd}T${hh}:${mm}:${ss}+09:00`,
+    year,
+    month,
+    day,
+    dow,
+    mmdd: `${m}-${dd}`,
   };
+}
+
+// Unified National Holidays + Year-End/New-Year Closure (12/29 - 01/03)
+export const CLOSED_MMDD = new Set([
+  "01-01", "01-02", "01-03",
+  "02-11", "02-23", "03-20", "04-29",
+  "05-03", "05-04", "05-05", "05-06",
+  "08-11", "09-21", "09-22", "09-23",
+  "11-03", "11-23", "12-29", "12-30", "12-31",
+]);
+
+export function isBusinessDayJst(offsetDays: number): boolean {
+  const p = getJstNow(offsetDays);
+  if (p.dow === 0 || p.dow === 6) return false;
+  if (CLOSED_MMDD.has(p.mmdd)) return false;
+  return true;
+}
+
+/**
+ * Computes a payment due date at least `minDays` calendar days ahead,
+ * automatically rolling forward to the next Japanese business day if it lands
+ * on a weekend, national holiday, or year-end/New-Year bank closure (12/29-01/03).
+ */
+export function getBusinessSafeDueDateJst(minDays = 7): { isoDate: string; compact: string; isoTimestamp: string } {
+  let offset = minDays;
+  while (!isBusinessDayJst(offset) && offset < minDays + 14) {
+    offset += 1;
+  }
+  return getJstNow(offset);
 }
 
 export function getClientIp(request: Request): string {
@@ -49,6 +91,30 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
     diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
   }
   return diff === 0;
+}
+
+export function isAllowedBrowserOrigin(origin: string | null, requestUrl: URL): boolean {
+  if (!origin) return true; // Non-browser CLI / server-to-server clients do not send Origin
+  if (origin === requestUrl.origin) return true;
+  if (origin === "https://mono-field.pages.dev") return true;
+  if (origin.startsWith("http://localhost:") || origin.startsWith("http://127.0.0.1:")) return true;
+  return false;
+}
+
+export function getRestrictedCorsHeaders(request: Request, methods = "GET, POST, DELETE, OPTIONS"): Record<string, string> {
+  const url = new URL(request.url);
+  const origin = request.headers.get("Origin");
+  const base: Record<string, string> = {
+    "Access-Control-Allow-Methods": methods,
+    "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id, Authorization, Idempotency-Key",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id",
+    Vary: "Origin",
+  };
+  if (origin && isAllowedBrowserOrigin(origin, url)) {
+    base["Access-Control-Allow-Origin"] = origin;
+    base["Access-Control-Allow-Credentials"] = "true";
+  }
+  return base;
 }
 
 export async function checkRateLimit(
@@ -97,32 +163,18 @@ export function verifyCsrfOrigin(request: Request): { ok: boolean; reason?: stri
     return { ok: true };
   }
   const url = new URL(request.url);
-  // Public stateless MCP endpoint uses explicit CORS
-  if (url.pathname === "/mcp" || url.pathname === "/api/mcp") {
-    return { ok: true };
-  }
-
   const origin = request.headers.get("Origin");
   const referer = request.headers.get("Referer");
-  const expectedOrigin = url.origin;
 
   if (origin) {
-    if (origin === expectedOrigin) return { ok: true };
-    // Allow local dev previews hitting local worker
-    if (
-      (origin.startsWith("http://localhost:") || origin.startsWith("http://127.0.0.1:")) &&
-      (expectedOrigin.startsWith("http://localhost:") || expectedOrigin.startsWith("http://127.0.0.1:"))
-    ) {
-      return { ok: true };
-    }
+    if (isAllowedBrowserOrigin(origin, url)) return { ok: true };
     return { ok: false, reason: "不正な送信元オリジンが検出されました（CSRF保護）。" };
   }
 
-  // If Cookie is present on a mutating request without Origin, verify Referer when provided
   if (referer) {
     try {
       const refUrl = new URL(referer);
-      if (refUrl.origin !== expectedOrigin) {
+      if (!isAllowedBrowserOrigin(refUrl.origin, url)) {
         return { ok: false, reason: "不正なリファラ元が検出されました（CSRF保護）。" };
       }
     } catch {
@@ -162,11 +214,11 @@ export async function writeAuditLog(db: D1Database, entry: AuditEntry): Promise<
   }
 }
 
-const CSP_POLICY = [
+export const CSP_POLICY = [
   "default-src 'self'",
   "script-src 'self' 'unsafe-inline' https://apis.google.com https://www.gstatic.com https://*.gstatic.com",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com data:",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self' data:",
   "img-src 'self' data: blob: https:",
   "connect-src 'self' https://*.googleapis.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://accounts.google.com https://apis.google.com",
   "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
@@ -176,19 +228,20 @@ const CSP_POLICY = [
   "frame-ancestors 'none'",
 ].join("; ");
 
-export function applySecurityHeaders(response: Response): Response {
+export function applySecurityHeaders(response: Response, options?: { noindex?: boolean }): Response {
   const headers = new Headers(response.headers);
-  headers.set("X-Robots-Tag", "noindex, nofollow");
+  if (options?.noindex) {
+    headers.set("X-Robots-Tag", "noindex, nofollow");
+  } else {
+    headers.delete("X-Robots-Tag");
+  }
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(self)");
-  // Required for Firebase Google Sign-In popup communication
   headers.set("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
-
-  const ct = (headers.get("Content-Type") || "").toLowerCase();
-  if (ct.includes("text/html") && !headers.has("Content-Security-Policy")) {
+  if (!headers.has("Content-Security-Policy")) {
     headers.set("Content-Security-Policy", CSP_POLICY);
   }
 

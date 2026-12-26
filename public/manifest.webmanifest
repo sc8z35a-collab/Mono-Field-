@@ -1,0 +1,22 @@
+{
+  "name": "Mono FIELD 公式オンラインストア",
+  "short_name": "Mono FIELD",
+  "description": "株式会社Mono FIELD公式オンラインストア。オーディオ・電源・PC周辺機器・生活家電・日用品の専門通販。",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f3f4f6",
+  "theme_color": "#131921",
+  "lang": "ja",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

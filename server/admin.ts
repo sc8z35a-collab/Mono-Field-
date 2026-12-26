@@ -284,11 +284,12 @@ export async function executeOrderCancellation(
     )
     .run();
 
-  // 3. Reverse earned points if awarded to a registered user
+  // 3. Reverse earned points (only if paid/awarded) & restore points_used if any
   const pointsEarned = Number(order.points_earned || 0);
-  if (order.user_id && pointsEarned > 0) {
+  const pointsUsed = Number((order as StoredOrderRow & { points_used?: number }).points_used || 0);
+  if (order.user_id && isPaid && pointsEarned > 0) {
     const alreadyReversed = await env.DB.prepare(
-      "SELECT 1 as ok FROM point_transactions WHERE user_id = ? AND order_number = ? AND points_delta < 0"
+      "SELECT 1 as ok FROM point_transactions WHERE user_id = ? AND order_number = ? AND reason LIKE '%取消%'"
     )
       .bind(order.user_id, order.order_number)
       .first();
@@ -311,8 +312,31 @@ export async function executeOrderCancellation(
         .run();
     }
   }
+  if (order.user_id && pointsUsed > 0) {
+    const alreadyRestored = await env.DB.prepare(
+      "SELECT 1 as ok FROM point_transactions WHERE user_id = ? AND order_number = ? AND reason LIKE '%返還%'"
+    )
+      .bind(order.user_id, order.order_number)
+      .first();
+    if (!alreadyRestored) {
+      await env.DB.prepare(
+        "INSERT INTO point_transactions (user_id, order_number, points_delta, reason, created_at) VALUES (?, ?, ?, ?, ?)"
+      )
+        .bind(
+          order.user_id,
+          order.order_number,
+          pointsUsed,
+          "注文キャンセルに伴う利用ポイント返還",
+          now.isoTimestamp
+        )
+        .run();
+      await env.DB.prepare("UPDATE users SET points = points + ? WHERE id = ?")
+        .bind(pointsUsed, order.user_id)
+        .run();
+    }
+  }
 
-  // 4. Update order status
+  // 4. Update order status & clear earned points
   await env.DB.prepare(`
     UPDATE orders
     SET status = 'cancelled',
@@ -321,6 +345,7 @@ export async function executeOrderCancellation(
         cancelled_at = ?,
         cancel_reason = ?,
         refunded_amount = ?,
+        points_earned = 0,
         updated_at = ?
     WHERE order_number = ?
   `)

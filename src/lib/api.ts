@@ -1,6 +1,8 @@
 import type {
   AccountOverview,
   AuthMeResponse,
+  BoardPost,
+  BoardReply,
   CouponResult,
   OrderRecord,
   PaymentMethod,
@@ -8,6 +10,8 @@ import type {
   ProductDetailResponse,
   RankingsResponse,
   Review,
+  SafetyNotice,
+  SavedAddressRecord,
   SavedCheckoutProfile,
 } from "../types";
 
@@ -65,12 +69,89 @@ export async function saveCheckoutProfileApi(
   };
 }
 
-export async function deleteSavedCheckoutApi(): Promise<void> {
-  const res = await fetch("/api/account/saved-checkout", {
+export async function deleteSavedCheckoutApi(scope: "all" | "address" | "payment" = "all"): Promise<void> {
+  const qs = scope !== "all" ? `?scope=${encodeURIComponent(scope)}` : "";
+  const res = await fetch(`/api/account/saved-checkout${qs}`, {
     method: "DELETE",
     credentials: "same-origin",
   });
   if (!res.ok) throw new Error("保存情報の削除に失敗しました。");
+}
+
+export async function updateAccountPreferencesApi(payload: {
+  emailNotifications?: boolean;
+  browsingHistoryEnabled?: boolean;
+}): Promise<{ emailNotifications: boolean; browsingHistoryEnabled: boolean; message: string }> {
+  const res = await fetch("/api/account/preferences", {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    preferences?: { emailNotifications?: boolean; browsingHistoryEnabled?: boolean };
+    emailNotifications?: boolean;
+    browsingHistoryEnabled?: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok) throw new Error(data.error || "設定の保存に失敗しました。");
+  const emailNotif = data.preferences?.emailNotifications ?? data.emailNotifications;
+  const histEnabled = data.preferences?.browsingHistoryEnabled ?? data.browsingHistoryEnabled;
+  return {
+    emailNotifications: emailNotif !== false,
+    browsingHistoryEnabled: histEnabled !== false,
+    message: data.message || "設定を保存しました。",
+  };
+}
+
+export async function addSavedAddressApi(payload: {
+  label: string;
+  customerName: string;
+  customerKana?: string;
+  customerPhone?: string;
+  postalCode: string;
+  prefecture: string;
+  addressLine1: string;
+  addressLine2?: string;
+  isDefault?: boolean;
+}): Promise<{ id: string; message: string }> {
+  const res = await fetch("/api/account/addresses", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { id?: string; message?: string; error?: string };
+  if (!res.ok || !data.id) throw new Error(data.error || "住所の追加に失敗しました。");
+  return { id: data.id, message: data.message || "お届け先住所を追加しました。" };
+}
+
+export async function deleteSavedAddressApi(id: string): Promise<void> {
+  const res = await fetch(`/api/account/addresses/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+  });
+  if (!res.ok) throw new Error("住所の削除に失敗しました。");
+}
+
+export async function exportAccountDataApi(): Promise<Record<string, unknown>> {
+  const res = await fetch("/api/account/export", { credentials: "same-origin" });
+  const data = (await res.json()) as Record<string, unknown> & { error?: string };
+  if (!res.ok) throw new Error(String(data.error || "データのエクスポートに失敗しました。"));
+  return data;
+}
+
+export async function deleteAccountApi(): Promise<{ message: string }> {
+  const res = await fetch("/api/account", {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirm: true }),
+  });
+  const data = (await res.json()) as { message?: string; error?: string };
+  if (!res.ok) throw new Error(data.error || "退会手続きに失敗しました。");
+  return { message: data.message || "退会手続きが完了しました。" };
 }
 
 export async function toggleWishlistApi(
@@ -97,6 +178,14 @@ export async function recordBrowsingHistoryApi(productId: string): Promise<void>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ productId }),
   }).catch(() => {});
+}
+
+export async function deleteBrowsingHistoryItemApi(productId: string): Promise<void> {
+  const res = await fetch(`/api/account/history/${encodeURIComponent(productId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+  });
+  if (!res.ok) throw new Error("閲覧履歴の削除に失敗しました。");
 }
 
 export async function clearBrowsingHistoryApi(): Promise<void> {
@@ -134,10 +223,12 @@ export async function submitProductReview(
     rating: number;
     title: string;
     body: string;
+    orderEmail?: string;
   }
 ): Promise<Review> {
   const res = await fetch(`/api/products/${encodeURIComponent(productId)}/reviews`, {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -148,20 +239,50 @@ export async function submitProductReview(
   return data.review;
 }
 
-export async function markReviewHelpful(reviewId: number): Promise<number> {
-  const res = await fetch(`/api/reviews/${reviewId}/helpful`, { method: "POST" });
-  const data = (await res.json()) as { helpfulCount?: number; error?: string };
+export async function updateProductReviewApi(
+  reviewId: number,
+  payload: { rating: number; title: string; body: string }
+): Promise<Review> {
+  const res = await fetch(`/api/reviews/${reviewId}`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { review?: Review; error?: string };
+  if (!res.ok || !data.review) throw new Error(data.error || "レビューの更新に失敗しました。");
+  return data.review;
+}
+
+export async function deleteProductReviewApi(reviewId: number): Promise<void> {
+  const res = await fetch(`/api/reviews/${reviewId}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+  });
+  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  if (!res.ok) throw new Error(data.error || "レビューの削除に失敗しました。");
+}
+
+export async function toggleReviewHelpfulApi(reviewId: number): Promise<{ helpfulCount: number; voted: boolean }> {
+  const res = await fetch(`/api/reviews/${reviewId}/helpful`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ toggle: true }),
+  });
+  const data = (await res.json()) as { helpfulCount?: number; voted?: boolean; error?: string };
   if (!res.ok || data.helpfulCount === undefined) {
     throw new Error(data.error || "操作に失敗しました。");
   }
-  return data.helpfulCount;
+  return { helpfulCount: data.helpfulCount, voted: data.voted !== false };
 }
 
-export async function validateCoupon(
-  code: string,
-  subtotal: number,
-  email?: string
-): Promise<CouponResult> {
+export async function markReviewHelpful(reviewId: number): Promise<number> {
+  const out = await toggleReviewHelpfulApi(reviewId);
+  return out.helpfulCount;
+}
+
+export async function validateCoupon(code: string, subtotal: number, email?: string): Promise<CouponResult> {
   const res = await fetch("/api/coupons/validate", {
     method: "POST",
     credentials: "same-origin",
@@ -200,8 +321,12 @@ export async function createOrder(payload: {
     date: string;
     time: string;
     giftWrapping: boolean;
+    giftStyle?: string;
+    giftMessage?: string;
   };
   couponCode?: string;
+  pointsToUse?: number;
+  saveProfile?: boolean;
   payment: {
     method: PaymentMethod;
     cardNumber?: string;
@@ -229,9 +354,14 @@ export async function createOrder(payload: {
   return data.order;
 }
 
-export async function lookupOrders(params: { orderNumber?: string; email?: string }): Promise<OrderRecord[]> {
+export async function lookupOrders(params: {
+  orderNumber?: string;
+  rmaNumber?: string;
+  email?: string;
+}): Promise<OrderRecord[]> {
   const qs = new URLSearchParams();
   if (params.orderNumber) qs.set("orderNumber", params.orderNumber);
+  if (params.rmaNumber) qs.set("rmaNumber", params.rmaNumber);
   if (params.email) qs.set("email", params.email);
   const res = await fetch(`/api/orders/lookup?${qs.toString()}`, { credentials: "same-origin" });
   const data = (await res.json()) as { orders?: OrderRecord[]; error?: string };
@@ -265,6 +395,7 @@ export async function submitReturnRequestApi(
     requestType: "defect_exchange" | "defect_refund" | "customer_return" | "warranty_1yr";
     reasonCategory?: string;
     reasonDetail: string;
+    items?: Array<{ productId: string; quantity: number }>;
   }
 ): Promise<{ rmaNumber: string; order: OrderRecord; message: string }> {
   const res = await fetch(`/api/orders/${encodeURIComponent(orderNumber)}/returns`, {
@@ -314,33 +445,82 @@ export async function submitInquiry(payload: {
   };
 }
 
-export async function subscribeNewsletter(email: string): Promise<{ couponCode: string; message: string }> {
+export async function subscribeNewsletter(
+  email: string
+): Promise<{ couponCode?: string; alreadySubscribed?: boolean; message: string }> {
   const res = await fetch("/api/newsletter", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email }),
   });
-  const data = (await res.json()) as { couponCode?: string; message?: string; error?: string };
-  if (!res.ok || !data.couponCode) {
+  const data = (await res.json()) as {
+    couponCode?: string;
+    alreadySubscribed?: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok) {
     throw new Error(data.error || "登録に失敗しました。");
   }
-  return { couponCode: data.couponCode, message: data.message || "" };
+  return {
+    couponCode: data.couponCode,
+    alreadySubscribed: Boolean(data.alreadySubscribed),
+    message: data.message || "",
+  };
+}
+
+export async function unsubscribeNewsletterApi(email: string): Promise<{ message: string }> {
+  const res = await fetch("/api/newsletter/unsubscribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  const data = (await res.json()) as { message?: string; error?: string };
+  if (!res.ok) throw new Error(data.error || "配信停止に失敗しました。");
+  return { message: data.message || "配信停止を承りました。" };
+}
+
+export async function createMcpAccessTokenApi(label = "Personal MCP Client"): Promise<{ token: string; createdAt: string }> {
+  const res = await fetch("/api/account/mcp-token", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label }),
+  });
+  const data = (await res.json()) as { token?: string; createdAt?: string; error?: string };
+  if (!res.ok || !data.token) throw new Error(data.error || "MCPトークンの発行に失敗しました。");
+  return { token: data.token, createdAt: data.createdAt || "" };
+}
+
+export async function revokeMcpAccessTokensApi(): Promise<void> {
+  const res = await fetch("/api/account/mcp-token", {
+    method: "DELETE",
+    credentials: "same-origin",
+  });
+  if (!res.ok) throw new Error("MCPトークンの失効に失敗しました。");
 }
 
 export async function fetchSafetyNotices(params?: {
   category?: string;
   q?: string;
-}): Promise<{ notices: import("../types").SafetyNotice[]; recallCount: number; reportCount: number }> {
+}): Promise<{ notices: SafetyNotice[]; recallCount: number; reportCount: number }> {
   const qs = new URLSearchParams();
   if (params?.category && params.category !== "すべて") qs.set("category", params.category);
   if (params?.q?.trim()) qs.set("q", params.q.trim());
   const res = await fetch(`/api/compliance/safety?${qs.toString()}`);
   if (!res.ok) throw new Error("製品安全情報の取得に失敗しました。");
   return (await res.json()) as {
-    notices: import("../types").SafetyNotice[];
+    notices: SafetyNotice[];
     recallCount: number;
     reportCount: number;
   };
+}
+
+export async function fetchSafetyNoticeDetailApi(noticeId: string): Promise<SafetyNotice> {
+  const res = await fetch(`/api/compliance/safety/${encodeURIComponent(noticeId)}`);
+  const data = (await res.json()) as { notice?: SafetyNotice; error?: string };
+  if (!res.ok || !data.notice) throw new Error(data.error || "安全情報の取得に失敗しました。");
+  return data.notice;
 }
 
 export async function submitSafetyReport(payload: {
@@ -375,27 +555,29 @@ export async function submitSafetyReport(payload: {
 
 export async function fetchBoardPosts(params?: {
   category?: string;
+  status?: string;
   q?: string;
   sort?: string;
-}): Promise<import("../types").BoardPost[]> {
+}): Promise<BoardPost[]> {
   const qs = new URLSearchParams();
   if (params?.category && params.category !== "すべて") qs.set("category", params.category);
+  if (params?.status && params.status !== "すべて") qs.set("status", params.status);
   if (params?.q?.trim()) qs.set("q", params.q.trim());
   if (params?.sort) qs.set("sort", params.sort);
   const res = await fetch(`/api/compliance/board?${qs.toString()}`);
   if (!res.ok) throw new Error("社外掲示板の取得に失敗しました。");
-  const data = (await res.json()) as { posts: import("../types").BoardPost[] };
+  const data = (await res.json()) as { posts: BoardPost[] };
   return data.posts || [];
 }
 
 export async function fetchBoardThread(postId: number): Promise<{
-  post: import("../types").BoardPost;
-  replies: import("../types").BoardReply[];
+  post: BoardPost;
+  replies: BoardReply[];
 }> {
   const res = await fetch(`/api/compliance/board/${postId}`);
   const data = (await res.json()) as {
-    post?: import("../types").BoardPost;
-    replies?: import("../types").BoardReply[];
+    post?: BoardPost;
+    replies?: BoardReply[];
     error?: string;
   };
   if (!res.ok || !data.post) throw new Error(data.error || "投稿が見つかりません。");
@@ -408,27 +590,41 @@ export async function createBoardPost(payload: {
   body: string;
   authorName: string;
   authorRole?: string;
-}): Promise<import("../types").BoardPost> {
+  deleteKey?: string;
+}): Promise<BoardPost> {
   const res = await fetch("/api/compliance/board", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as { post?: import("../types").BoardPost; error?: string };
+  const data = (await res.json()) as { post?: BoardPost; error?: string };
   if (!res.ok || !data.post) throw new Error(data.error || "投稿に失敗しました。");
   return data.post;
+}
+
+export async function deleteBoardPostApi(postId: number, deleteKey?: string): Promise<void> {
+  const res = await fetch(`/api/compliance/board/${postId}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ deleteKey: deleteKey || "" }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  if (!res.ok) throw new Error(data.error || "投稿の削除に失敗しました。");
 }
 
 export async function replyBoardPost(
   postId: number,
   payload: { authorName: string; authorRole?: string; body: string }
-): Promise<import("../types").BoardReply> {
+): Promise<BoardReply> {
   const res = await fetch(`/api/compliance/board/${postId}/replies`, {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as { reply?: import("../types").BoardReply; error?: string };
+  const data = (await res.json()) as { reply?: BoardReply; error?: string };
   if (!res.ok || !data.reply) throw new Error(data.error || "返信の投稿に失敗しました。");
   return data.reply;
 }
@@ -440,18 +636,68 @@ export async function upvoteBoardPost(postId: number): Promise<number> {
   return data.upvotes;
 }
 
-export async function reportBoardPost(postId: number): Promise<{ reported: boolean; message: string }> {
-  const res = await fetch(`/api/compliance/board/${postId}/report`, { method: "POST" });
+export async function reportBoardPost(postId: number, reason = "不適切な内容・規約違反"): Promise<{ reported: boolean; message: string }> {
+  const res = await fetch(`/api/compliance/board/${postId}/report`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason }),
+  });
   const data = (await res.json()) as { reported?: boolean; message?: string; error?: string };
   if (!res.ok) throw new Error(data.error || "通報に失敗しました。");
   return { reported: true, message: data.message || "事務局へ通報を受け付けました。" };
 }
 
+let cachedMcpSessionId: string | null = null;
+
+async function ensureMcpSession(): Promise<string> {
+  if (cachedMcpSessionId) return cachedMcpSessionId;
+  const initRes = await fetch("/mcp", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: "init-" + Date.now(),
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "mono-field-web-client", version: "2.4.0" },
+      },
+    }),
+  });
+  const sid = initRes.headers.get("Mcp-Session-Id");
+  if (!initRes.ok || !sid) {
+    throw new Error("MCPセッションの初期化に失敗しました。");
+  }
+  cachedMcpSessionId = sid;
+  return sid;
+}
+
 export async function callMcpRpc(method: string, params?: Record<string, unknown>): Promise<unknown> {
+  const sid = await ensureMcpSession();
   const res = await fetch("/mcp", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      "Mcp-Session-Id": sid,
+    },
     body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }),
   });
+  if (res.status === 404 || res.status === 400) {
+    cachedMcpSessionId = null;
+    const newSid = await ensureMcpSession();
+    const retry = await fetch("/mcp", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "Mcp-Session-Id": newSid,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }),
+    });
+    return await retry.json();
+  }
   return await res.json();
 }

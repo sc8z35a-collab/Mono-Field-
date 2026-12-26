@@ -47,6 +47,7 @@ export interface OrderEmailPayload {
   couponCode: string | null;
   subtotal: number;
   discount: number;
+  pointsUsed?: number;
   shippingFee: number;
   giftFee: number;
   paymentFee: number;
@@ -107,33 +108,33 @@ function buildPaymentSummaryLines(order: OrderEmailPayload): string[] {
       `お支払い方法：${order.paymentMethodLabel}（${pd.installments || "一括払い"}）`,
       `ご利用カード：${pd.brand || "カード"} ${pd.maskedNumber || ""}（有効期限 ${pd.expiry || ""}）`,
       `決済承認番号：${pd.authCode || ""}`,
-      `決済状況：決済承認済（平日14:00までの確定分は当日出荷）`,
+      `決済状況：決済承認済（営業日14:00までの確定分は当日出荷）`,
     ];
   }
   if (order.paymentMethod === "paypay") {
     return [
       `お支払い方法：${order.paymentMethodLabel}`,
       `PayPay決済番号：${pd.transactionId || ""}`,
-      `決済状況：決済完了（平日14:00までの確定分は当日出荷）`,
+      `決済状況：決済完了（営業日14:00までの確定分は当日出荷）`,
     ];
   }
   if (order.paymentMethod === "bank_transfer") {
     return [
       `お支払い方法：${order.paymentMethodLabel}（前払い）`,
-      `振込先：${pd.bankName || "三菱UFJ銀行"}（コード ${pd.bankCode || "0005"}） ${pd.branchName || "渋谷明治通支店"}（店番 ${pd.branchCode || "168"}）`,
+      `振込先：${pd.bankName || "三菱UFJ銀行"}（コード ${pd.bankCode || "0005"}） ${pd.branchName || "渋谷明治通支店"}（店番 ${pd.branchCode || "470"}）`,
       `口座種別・番号：${pd.accountType || "普通"} ${pd.accountNumber || "4829103"}`,
       `口座名義：${pd.accountHolder || "カ）モノフィールド"}（${pd.accountHolderFull || "株式会社Mono FIELD"}）`,
-      `お振込金額：${yen(order.total)} ／ お振込期限：${pd.dueDate || "7日以内"}`,
+      `お振込金額：${yen(order.total)} ／ お振込期限：${pd.dueDate || "7営業日以内"} 15:00`,
       `推奨ご依頼人名：${pd.transferReference || order.orderNumber}`,
-      `※振込手数料はお客様ご負担となります。ご入金確認後1〜2営業日以内に出荷いたします。`,
+      `※振込手数料はお客様ご負担となります。ご入金確認が営業日14:00までの場合は当日、14:00以降は翌営業日に出荷いたします。`,
     ];
   }
   return [
-    `お支払い方法：${order.paymentMethodLabel}（前払い）`,
+    `お支払い方法：${order.paymentMethodLabel}（前払い・上限¥300,000）`,
     `お支払い店舗：${pd.storeName || ""}`,
     `払込票／決済番号：${pd.paymentCode || ""} ／ 確認番号：${pd.confirmationNumber || ""}`,
     `お支払い金額：${yen(order.total)}（コンビニ決済手数料 ¥220 税込含む）`,
-    `お支払い期限：${pd.dueDate || "7日以内"} 23:59`,
+    `お支払い期限：${pd.dueDate || "7営業日以内"} 23:59`,
   ];
 }
 
@@ -156,6 +157,9 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
     )
     .join("\n");
 
+  const ptsUsed = Number(order.pointsUsed || 0);
+  const isUnpaidMethod = order.paymentMethod === "bank_transfer" || order.paymentMethod === "konbini";
+
   const textBody = [
     `${order.customer.name} 様`,
     "",
@@ -163,7 +167,7 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
     "以下の内容にてご注文を正式に承りました。本メールは詳細な御買上明細書（適格簡易請求書情報）およびご注文後の重要ガイドラインを兼ねておりますので、商品お受け取りまで大切に保管してください。",
     "",
     "================================================================",
-    "■ ご注文基本情報（適格請求書発行事業者登録番号：T8011001154829）",
+    "■ ご注文基本情報（適格請求書発行事業者登録番号：T5011001154829）",
     "================================================================",
     `ご注文番号　　：${order.orderNumber}`,
     `ご注文日時　　：${order.createdAt}`,
@@ -177,12 +181,13 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
     "----------------------------------------------------------------",
     `商品小計（10%対象）：${yen(order.subtotal)}`,
     ...(order.discount > 0 ? [`クーポン割引（${order.couponCode || ""}）：-${yen(order.discount)}`] : []),
-    `配送料（税込3,000円以上全国無料）：${order.shippingFee === 0 ? "無料" : yen(order.shippingFee)}`,
+    ...(ptsUsed > 0 ? [`ポイント利用：-${yen(ptsUsed)}（${ptsUsed.toLocaleString("ja-JP")} pt）`] : []),
+    `配送料（割引後商品代金¥3,000以上で全国無料）：${order.shippingFee === 0 ? "無料" : yen(order.shippingFee)}`,
     ...(order.giftFee > 0 ? [`有料ギフト梱包料：${yen(order.giftFee)}`] : []),
     ...(order.paymentFee > 0 ? [`コンビニ決済手数料：${yen(order.paymentFee)}`] : []),
     `お支払い合計（税込）：${yen(order.total)}`,
     `（内 消費税等 10%対象額：${yen(order.taxIncluded)}）`,
-    `獲得ポイント（50円につき1pt）：+${order.pointsEarned.toLocaleString("ja-JP")} pt`,
+    `獲得${isUnpaidMethod ? "予定" : ""}ポイント（割引後商品代金50円につき1pt）：+${order.pointsEarned.toLocaleString("ja-JP")} pt`,
     "",
     "================================================================",
     "■ お支払い詳細",
@@ -203,9 +208,9 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
     "================================================================",
     "■ ご注文後の重要ガイドライン",
     "================================================================",
-    "1. 出荷目安：クレジットカード・PayPay決済は平日14:00までの確定で当日出荷、14:00以降および土日祝は翌営業日出荷となります。銀行振込・コンビニ支払いはご入金確認後1〜2営業日以内の出荷となります。",
-    "2. 発送前キャンセル：出荷手配前（当日平日13:30まで）に限り、お電話またはお問い合わせフォームより無償キャンセルを承ります。",
-    "3. 適格請求書（領収書）の再発行：以下のご注文照会ページより、ご注文番号またはメールアドレスでいつでも印刷・PDF保存いただけます。",
+    "1. 出荷目安：クレジットカード・PayPay決済は営業日14:00までの確定で当日出荷、14:00以降および土日祝・年末年始（12/29〜1/3）は翌営業日出荷となります。銀行振込・コンビニ支払いはご入金確認が営業日14:00までの場合は当日、それ以降は翌営業日出荷となります。",
+    "2. 発送前キャンセル：出荷手配前（当日出荷対象は営業日14:00まで／営業時間外・休業日注文は翌営業日14:00まで）に限り、ご注文照会ページ・お電話またはお問い合わせフォームより無償キャンセルを承ります。",
+    "3. 適格請求書（領収書）の発行：お支払い完了後、ご注文照会ページよりご注文番号とメールアドレスの2要素照合でいつでも印刷・PDF保存いただけます。",
     "   https://mono-field.pages.dev/orders",
     "4. 製品安全・法令適合ガイドライン：充電機器・バッテリー・電気家電・無線機器のご使用前に同梱の取扱説明書および安全注意をご確認ください。",
     "   https://mono-field.pages.dev/compliance/safety",
@@ -214,10 +219,9 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
     "----------------------------------------------------------------",
     "株式会社Mono FIELD（Mono FIELD Inc.）",
     "〒150-0002 東京都渋谷区渋谷2-19-15 MF渋谷スクエア 6F",
-    "適格請求書発行事業者登録番号：T8011001154829",
-    "カスタマーサポート直通：03-6412-8840（平日 10:00〜18:00／土日祝・年末年始除く）",
-    "メール窓口：support@monofield.jp",
-    "公式オンラインストア：https://mono-field.pages.dev",
+    "適格請求書発行事業者登録番号：T5011001154829",
+    "カスタマーサポート直通：03-6412-8840（平日 10:00〜18:00／土日祝・年末年始12/29〜1/3除く）",
+    "メール窓口：support@monofield.jp ／ 公式オンラインストア：https://mono-field.pages.dev",
     "----------------------------------------------------------------",
   ].join("\n");
 
@@ -236,7 +240,7 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
     )
     .join("");
 
-  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic','Hiragino Kaku Gothic ProN','Meiryo',sans-serif;color:#0f1111;line-height:1.7;">
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Kaku Gothic ProN','Yu Gothic UI','Meiryo',sans-serif;color:#0f1111;line-height:1.7;">
   <div style="max-width:680px;margin:0 auto;background:#ffffff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
     <div style="background:#131921;color:#ffffff;padding:18px 24px;">
       <div style="font-size:11px;letter-spacing:0.12em;color:#febd69;">MONO FIELD OFFICIAL STORE</div>
@@ -247,7 +251,7 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
       <p>この度は株式会社Mono FIELDをご利用いただきありがとうございます。以下の通りご注文を確定いたしました（送信先：<strong>${escHtml(order.customer.email)}</strong>）。</p>
       <div style="background:#f7f8f8;border:1px solid #d5d9d9;border-radius:6px;padding:12px 16px;margin:16px 0;font-size:13px;">
         <div><strong>ご注文番号：</strong>${escHtml(order.orderNumber)} ／ <strong>受付日時：</strong>${escHtml(order.createdAt)}</div>
-        <div><strong>ステータス：</strong>${escHtml(order.statusLabel)} ／ <strong>適格請求書登録番号：</strong>T8011001154829</div>
+        <div><strong>ステータス：</strong>${escHtml(order.statusLabel)} ／ <strong>適格請求書登録番号：</strong>T5011001154829</div>
       </div>
       <h2 style="font-size:15px;border-bottom:2px solid #131921;padding-bottom:6px;">ご注文明細（税込）</h2>
       <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px;">
@@ -262,11 +266,12 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
       <div style="text-align:right;font-size:13.5px;margin-bottom:18px;">
         <div>商品小計（10%対象）：${yen(order.subtotal)}</div>
         ${order.discount > 0 ? `<div style="color:#067d62;">クーポン割引（${escHtml(order.couponCode || "")}）：-${yen(order.discount)}</div>` : ""}
+        ${ptsUsed > 0 ? `<div style="color:#067d62;">ポイント利用：-${yen(ptsUsed)}（${ptsUsed.toLocaleString("ja-JP")} pt）</div>` : ""}
         <div>配送料：${order.shippingFee === 0 ? "無料" : yen(order.shippingFee)}</div>
         ${order.giftFee > 0 ? `<div>ギフト梱包料：${yen(order.giftFee)}</div>` : ""}
         ${order.paymentFee > 0 ? `<div>コンビニ決済手数料：${yen(order.paymentFee)}</div>` : ""}
         <div style="font-size:18px;font-weight:700;color:#b12704;margin-top:6px;">お支払い合計：${yen(order.total)}（内消費税 ${yen(order.taxIncluded)}）</div>
-        <div style="color:#067d62;font-size:12.5px;">付与ポイント：+${order.pointsEarned.toLocaleString("ja-JP")} pt（50円につき1pt）</div>
+        <div style="color:#067d62;font-size:12.5px;">付与${isUnpaidMethod ? "予定" : ""}ポイント：+${order.pointsEarned.toLocaleString("ja-JP")} pt（割引後商品代金50円につき1pt）</div>
       </div>
       <h2 style="font-size:15px;border-bottom:2px solid #131921;padding-bottom:6px;">お支払い・お届け先情報</h2>
       <div style="font-size:13px;background:#f7f8f8;padding:12px 16px;border-radius:6px;margin-bottom:16px;">
@@ -277,13 +282,13 @@ export function buildOrderConfirmationEmail(order: OrderEmailPayload): {
       </div>
       <h2 style="font-size:15px;border-bottom:2px solid #131921;padding-bottom:6px;">ご注文後のガイドライン</h2>
       <ul style="font-size:13px;padding-left:20px;margin:8px 0;">
-        <li><strong>当日出荷締切：</strong>クレジットカード・PayPay決済は平日14:00まで当日出荷（前払いは入金確認後1〜2営業日以内出荷）。</li>
-        <li><strong>発送前キャンセル：</strong>出荷手配前（当日平日13:30まで）は無償キャンセル可能です。</li>
-        <li><strong>領収書・インボイス：</strong><a href="https://mono-field.pages.dev/orders">ご注文照会ページ</a>よりいつでも印刷・PDF保存いただけます。</li>
+        <li><strong>当日出荷締切：</strong>クレジットカード・PayPay決済は営業日14:00まで当日出荷（前払いは入金確認が営業日14:00までなら当日出荷、それ以降は翌営業日出荷）。</li>
+        <li><strong>発送前キャンセル：</strong>出荷手配前（当日出荷対象は営業日14:00まで／営業時間外・休業日注文は翌営業日14:00まで）は無償キャンセル可能です。</li>
+        <li><strong>領収書・インボイス：</strong>お支払い完了後、<a href="https://mono-field.pages.dev/orders">ご注文照会ページ</a>（ご注文番号＋メールアドレス2要素照合）より印刷・PDF保存いただけます。</li>
         <li><strong>製品安全・返品返金：</strong>別送の「返品・交換・返金および1年間店舗保証のご案内」メールおよび<a href="https://mono-field.pages.dev/compliance/safety">製品安全ページ</a>をご確認ください。</li>
       </ul>
       <div style="margin-top:20px;padding-top:12px;border-top:1px solid #d5d9d9;font-size:12px;color:#565959;">
-        株式会社Mono FIELD ／ 〒150-0002 東京都渋谷区渋谷2-19-15 MF渋谷スクエア 6F<br/>
+        株式会社Mono FIELD ／ 〒150-0002 東京都渋谷区渋谷2-19-15 MF渋谷スクエア 6F ／ 登録番号：T5011001154829<br/>
         カスタマーサポート：03-6412-8840（平日10:00〜18:00）／ support@monofield.jp
       </div>
     </div>
@@ -354,7 +359,7 @@ export function buildReturnsRefundsEmail(order: OrderEmailPayload): {
     "----------------------------------------------------------------",
   ].join("\n");
 
-  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic','Hiragino Kaku Gothic ProN','Meiryo',sans-serif;color:#0f1111;line-height:1.7;">
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Kaku Gothic ProN','Hiragino Sans','Yu Gothic','Meiryo',sans-serif;color:#0f1111;line-height:1.7;">
   <div style="max-width:680px;margin:0 auto;background:#ffffff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
     <div style="background:#232f3e;color:#ffffff;padding:18px 24px;">
       <div style="font-size:11px;letter-spacing:0.12em;color:#febd69;">MONO FIELD CUSTOMER SUPPORT</div>
@@ -634,7 +639,7 @@ export async function dispatchPaymentConfirmedEmail(
     "株式会社Mono FIELD カスタマーサポート（03-6412-8840／平日10:00〜18:00／support@monofield.jp）",
   ].join("\n");
 
-  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic',sans-serif;color:#0f1111;line-height:1.7;">
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Kaku Gothic ProN','Hiragino Sans','Yu Gothic','Meiryo',sans-serif;color:#0f1111;line-height:1.7;">
   <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
     <div style="background:#131921;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD PAYMENT CONFIRMED</div><h1 style="margin:4px 0 0;font-size:18px;">ご入金確認のご連絡</h1></div>
     <div style="padding:20px 22px;font-size:14px;">
@@ -693,7 +698,7 @@ export async function dispatchShipmentEmail(
     "株式会社Mono FIELD カスタマーサポート（03-6412-8840／平日10:00〜18:00／support@monofield.jp）",
   ].join("\n");
 
-  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic',sans-serif;color:#0f1111;line-height:1.7;">
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Kaku Gothic ProN','Hiragino Sans','Yu Gothic','Meiryo',sans-serif;color:#0f1111;line-height:1.7;">
   <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
     <div style="background:#131921;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD SHIPMENT DISPATCHED</div><h1 style="margin:4px 0 0;font-size:18px;">商品発送完了・お荷物追跡番号のご案内</h1></div>
     <div style="padding:20px 22px;font-size:14px;">
@@ -727,35 +732,40 @@ export async function dispatchCancellationEmail(
   nowJstIso: string
 ): Promise<StoredOrderEmail> {
   const fromAddress = "株式会社Mono FIELD カスタマーサポート <support@monofield.jp>";
-  const subject = `【Mono FIELD】ご注文キャンセルおよびご返金手続き完了のお知らせ（ご注文番号：${order.orderNumber}）`;
+  const subject =
+    refundAmount > 0
+      ? `【Mono FIELD】ご注文キャンセルおよびご返金手続き完了のお知らせ（ご注文番号：${order.orderNumber}）`
+      : `【Mono FIELD】ご注文キャンセル完了のお知らせ（ご入金前取消・ご注文番号：${order.orderNumber}）`;
 
   const textBody = [
     `${order.customerName} 様`,
     "",
-    `下記ご注文のキャンセル手続きおよび在庫戻入・決済取消（ご返金）処理が完了いたしましたのでご案内いたします。`,
+    refundAmount > 0
+      ? `下記ご注文のキャンセル手続きおよび在庫戻入・決済取消（ご返金）処理が完了いたしましたのでご案内いたします。`
+      : `下記ご注文（ご入金前）のキャンセル手続きおよび在庫戻入が完了いたしましたのでご案内いたします。お支払い・お振込みは不要です。`,
     "",
     `ご注文番号　：${order.orderNumber}`,
     `処理日時　　：${nowJstIso}`,
     `キャンセル理由：${reason}`,
     `お支払い方法：${order.paymentMethodLabel}`,
-    `返金・取消額：${refundAmount > 0 ? `${yen(refundAmount)}（税込）` : "ご入金前キャンセルのためご請求なし"}`,
+    `返金・取消額：${refundAmount > 0 ? `${yen(refundAmount)}（税込）` : "ご入金前キャンセルのためご請求・ご返金なし"}`,
     "",
     refundAmount > 0
       ? "・クレジットカード／PayPay決済の場合、決済取消データを送信済みです。カード会社の締め日により一度引き落とし後に翌月相殺返金となる場合がございます。"
       : "・銀行振込／コンビニ支払い（ご入金前）のキャンセルとなりますため、お振込み・お支払いは不要です。",
-    "・本ご注文で付与されたポイントは自動的に取り消し（調整）となります。",
+    "・本ご注文で付与（または付与予定）されたポイントは自動的に取り消し（0pt）となります。",
     "",
     "またのご利用を心よりお待ちしております。",
     "株式会社Mono FIELD カスタマーサポート（03-6412-8840／平日10:00〜18:00／support@monofield.jp）",
   ].join("\n");
 
-  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic',sans-serif;color:#0f1111;line-height:1.7;">
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Kaku Gothic ProN','Yu Gothic UI','Meiryo',sans-serif;color:#0f1111;line-height:1.7;">
   <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
-    <div style="background:#232f3e;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD ORDER CANCELLED</div><h1 style="margin:4px 0 0;font-size:18px;">ご注文キャンセル・返金手続き完了のお知らせ</h1></div>
+    <div style="background:#232f3e;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD ORDER CANCELLED</div><h1 style="margin:4px 0 0;font-size:18px;">${refundAmount > 0 ? "ご注文キャンセル・返金手続き完了のお知らせ" : "ご注文キャンセル完了のお知らせ（ご入金前）"}</h1></div>
     <div style="padding:20px 22px;font-size:14px;">
       <p>${escHtml(order.customerName)} 様</p>
       <p>ご注文番号 <strong>${escHtml(order.orderNumber)}</strong> のキャンセル処理が完了しました。</p>
-      <p><strong>理由：</strong>${escHtml(reason)} ／ <strong>返金・決済取消額：</strong>${refundAmount > 0 ? yen(refundAmount) : "ご入金前のためご請求なし"}</p>
+      <p><strong>理由：</strong>${escHtml(reason)} ／ <strong>返金・決済取消額：</strong>${refundAmount > 0 ? yen(refundAmount) : "ご入金前のためご請求・ご返金なし"}</p>
     </div>
   </div></body></html>`;
 
@@ -819,7 +829,7 @@ export async function dispatchRmaStatusEmail(
     "株式会社Mono FIELD カスタマーサポート（03-6412-8840／平日10:00〜18:00／support@monofield.jp）",
   ].join("\n");
 
-  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'BIZ UDPGothic',sans-serif;color:#0f1111;line-height:1.7;">
+  const htmlBody = `<!doctype html><html lang="ja"><body style="margin:0;padding:20px;background:#f3f4f6;font-family:'Hiragino Kaku Gothic ProN','Hiragino Sans','Yu Gothic','Meiryo',sans-serif;color:#0f1111;line-height:1.7;">
   <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #d5d9d9;border-radius:8px;overflow:hidden;">
     <div style="background:#232f3e;color:#fff;padding:16px 22px;"><div style="font-size:11px;color:#febd69;">MONO FIELD RMA SUPPORT</div><h1 style="margin:4px 0 0;font-size:18px;">返品・交換・保証申請のご案内（${escHtml(rma.statusLabel)}）</h1></div>
     <div style="padding:20px 22px;font-size:14px;">
