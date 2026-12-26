@@ -238,6 +238,44 @@ export function ReceiptView({ order, showPrintButton = true }: ReceiptViewProps)
         </div>
       </div>
 
+      {/* Official Dispatched Emails (2 emails sent to checkout-registered customer.email) */}
+      {order.emails && order.emails.length > 0 && (
+        <div className="no-print" style={{ marginTop: "1.5rem", borderTop: "1px solid var(--border-hairline)", paddingTop: "1.2rem" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "0.5rem", marginBottom: "0.7rem" }}>
+            <div>
+              <div className="eyebrow" style={{ color: "var(--accent-moss)" }}>OFFICIAL MONO FIELD EMAILS DISPATCHED (2通)</div>
+              <strong style={{ fontSize: "14px" }}>
+                購入時登録メール（<span className="mono">{order.customer.email}</span>）宛 送信済み公式メール
+              </strong>
+            </div>
+            <span className="ec-badge ok">
+              {order.emails.some((e) => e.deliveryStatus === "sent") ? "外部メール送信完了" : "公式メール発行済（控え閲覧可）"}
+            </span>
+          </div>
+          <div className="accordion">
+            {order.emails.map((em, idx) => (
+              <details key={em.id || idx} open={idx === 0}>
+                <summary>
+                  <span>
+                    {idx === 0 ? "【1通目：詳細明細書・注文確認・ガイドライン】" : "【2通目：返品・交換・返金・1年間保証のご案内】"}{" "}
+                    {em.subject}
+                  </span>
+                </summary>
+                <div className="accordion-body">
+                  <div style={{ fontSize: "12px", color: "var(--ink-muted)", marginBottom: "0.6rem", lineHeight: 1.7 }}>
+                    <div><strong>差出人 (From)：</strong>{em.fromAddress}</div>
+                    <div><strong>宛先 (To・購入時登録メール)：</strong><span className="mono">{em.toAddress}</span></div>
+                    <div><strong>件名 (Subject)：</strong>{em.subject}</div>
+                    <div><strong>発行日時：</strong><span className="mono">{formatJapaneseDateTime(em.createdAt)}</span></div>
+                  </div>
+                  <pre className="email-preview-pre">{em.textBody}</pre>
+                </div>
+              </details>
+            ))}
+          </div>
+        </div>
+      )}
+
       {showPrintButton && (
         <div className="no-print" style={{ marginTop: "1.5rem", display: "flex", justifyContent: "flex-end", gap: "0.75rem" }}>
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => window.print()}>

@@ -266,3 +266,132 @@ export async function subscribeNewsletter(email: string): Promise<{ couponCode: 
   }
   return { couponCode: data.couponCode, message: data.message || "" };
 }
+
+export async function fetchSafetyNotices(params?: {
+  category?: string;
+  q?: string;
+}): Promise<{ notices: import("../types").SafetyNotice[]; recallCount: number; reportCount: number }> {
+  const qs = new URLSearchParams();
+  if (params?.category && params.category !== "すべて") qs.set("category", params.category);
+  if (params?.q?.trim()) qs.set("q", params.q.trim());
+  const res = await fetch(`/api/compliance/safety?${qs.toString()}`);
+  if (!res.ok) throw new Error("製品安全情報の取得に失敗しました。");
+  return (await res.json()) as {
+    notices: import("../types").SafetyNotice[];
+    recallCount: number;
+    reportCount: number;
+  };
+}
+
+export async function submitSafetyReport(payload: {
+  productName: string;
+  orderNumber?: string;
+  symptomType: string;
+  reporterName: string;
+  reporterEmail: string;
+  reporterPhone?: string;
+  details: string;
+}): Promise<{ reportNumber: string; createdAt: string; message: string }> {
+  const res = await fetch("/api/compliance/safety/report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    reportNumber?: string;
+    createdAt?: string;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.reportNumber) {
+    throw new Error(data.error || "安全報告の送信に失敗しました。");
+  }
+  return {
+    reportNumber: data.reportNumber,
+    createdAt: data.createdAt || "",
+    message: data.message || "",
+  };
+}
+
+export async function fetchBoardPosts(params?: {
+  category?: string;
+  q?: string;
+  sort?: string;
+}): Promise<import("../types").BoardPost[]> {
+  const qs = new URLSearchParams();
+  if (params?.category && params.category !== "すべて") qs.set("category", params.category);
+  if (params?.q?.trim()) qs.set("q", params.q.trim());
+  if (params?.sort) qs.set("sort", params.sort);
+  const res = await fetch(`/api/compliance/board?${qs.toString()}`);
+  if (!res.ok) throw new Error("社外掲示板の取得に失敗しました。");
+  const data = (await res.json()) as { posts: import("../types").BoardPost[] };
+  return data.posts || [];
+}
+
+export async function fetchBoardThread(postId: number): Promise<{
+  post: import("../types").BoardPost;
+  replies: import("../types").BoardReply[];
+}> {
+  const res = await fetch(`/api/compliance/board/${postId}`);
+  const data = (await res.json()) as {
+    post?: import("../types").BoardPost;
+    replies?: import("../types").BoardReply[];
+    error?: string;
+  };
+  if (!res.ok || !data.post) throw new Error(data.error || "投稿が見つかりません。");
+  return { post: data.post, replies: data.replies || [] };
+}
+
+export async function createBoardPost(payload: {
+  category: string;
+  title: string;
+  body: string;
+  authorName: string;
+  authorRole?: string;
+}): Promise<import("../types").BoardPost> {
+  const res = await fetch("/api/compliance/board", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { post?: import("../types").BoardPost; error?: string };
+  if (!res.ok || !data.post) throw new Error(data.error || "投稿に失敗しました。");
+  return data.post;
+}
+
+export async function replyBoardPost(
+  postId: number,
+  payload: { authorName: string; authorRole?: string; body: string }
+): Promise<import("../types").BoardReply> {
+  const res = await fetch(`/api/compliance/board/${postId}/replies`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as { reply?: import("../types").BoardReply; error?: string };
+  if (!res.ok || !data.reply) throw new Error(data.error || "返信の投稿に失敗しました。");
+  return data.reply;
+}
+
+export async function upvoteBoardPost(postId: number): Promise<number> {
+  const res = await fetch(`/api/compliance/board/${postId}/upvote`, { method: "POST" });
+  const data = (await res.json()) as { upvotes?: number; error?: string };
+  if (!res.ok || data.upvotes === undefined) throw new Error(data.error || "操作に失敗しました。");
+  return data.upvotes;
+}
+
+export async function reportBoardPost(postId: number): Promise<{ reported: boolean; message: string }> {
+  const res = await fetch(`/api/compliance/board/${postId}/report`, { method: "POST" });
+  const data = (await res.json()) as { reported?: boolean; message?: string; error?: string };
+  if (!res.ok) throw new Error(data.error || "通報に失敗しました。");
+  return { reported: true, message: data.message || "事務局へ通報を受け付けました。" };
+}
+
+export async function callMcpRpc(method: string, params?: Record<string, unknown>): Promise<unknown> {
+  const res = await fetch("/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }),
+  });
+  return await res.json();
+}

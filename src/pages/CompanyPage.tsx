@@ -299,6 +299,12 @@ export function CompanyPage({ onNavigate }: CompanyPageProps) {
         <button type="button" className="btn btn-primary" onClick={() => onNavigate("/")}>
           オンラインストアを見る
         </button>
+        <button type="button" className="btn btn-secondary" onClick={() => onNavigate("/compliance/safety")}>
+          製品安全への取り組み
+        </button>
+        <button type="button" className="btn btn-secondary" onClick={() => onNavigate("/compliance/board")}>
+          社外掲示板（公開ボード）
+        </button>
         <button type="button" className="btn btn-secondary" onClick={() => onNavigate("/ranking")}>
           売上ランキングを見る
         </button>

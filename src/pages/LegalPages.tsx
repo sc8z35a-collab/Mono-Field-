@@ -50,8 +50,22 @@ export function LegalPages({ slug, onNavigate }: LegalPagesProps) {
             <button
               type="button"
               className="legal-nav-btn"
-              onClick={() => onNavigate("/company")}
+              onClick={() => onNavigate("/compliance/safety")}
               style={{ marginTop: "0.5rem", borderTop: "1px solid var(--border-hairline)", paddingTop: "0.75rem" }}
+            >
+              製品安全への取り組み →
+            </button>
+            <button
+              type="button"
+              className="legal-nav-btn"
+              onClick={() => onNavigate("/compliance/board")}
+            >
+              社外掲示板（公開ボード） →
+            </button>
+            <button
+              type="button"
+              className="legal-nav-btn"
+              onClick={() => onNavigate("/company")}
             >
               会社概要・運営体制 →
             </button>

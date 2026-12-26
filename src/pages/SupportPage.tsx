@@ -1,8 +1,11 @@
-import { FormEvent, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 import { COMPANY, FAQ_CATEGORIES } from "../data/companyAndLegal";
 import { submitInquiry } from "../lib/api";
+import type { AuthUser, SavedCheckoutProfile } from "../types";
 
 interface SupportPageProps {
+  user?: AuthUser | null;
+  savedCheckout?: SavedCheckoutProfile | null;
   onNavigate: (path: string) => void;
 }
 
@@ -74,7 +77,7 @@ function getOperatorStatus(): { open: boolean; label: string } {
   };
 }
 
-export function SupportPage({ onNavigate }: SupportPageProps) {
+export function SupportPage({ user, savedCheckout, onNavigate }: SupportPageProps) {
   const [category, setCategory] = useState(INQUIRY_CATEGORIES[0]);
   const [orderNumber, setOrderNumber] = useState("");
   const [name, setName] = useState("");
@@ -87,6 +90,17 @@ export function SupportPage({ onNavigate }: SupportPageProps) {
   const [expandAllFaq, setExpandAllFaq] = useState(false);
   const [faqSearch, setFaqSearch] = useState("");
   const [faqCategoryFilter, setFaqCategoryFilter] = useState("すべて");
+
+  useEffect(() => {
+    if (savedCheckout) {
+      if (!name && savedCheckout.customerName) setName(savedCheckout.customerName);
+      if (!email && savedCheckout.customerEmail) setEmail(savedCheckout.customerEmail);
+      if (!phone && savedCheckout.customerPhone) setPhone(savedCheckout.customerPhone);
+    } else if (user) {
+      if (!name && user.name) setName(user.name);
+      if (!email && user.email) setEmail(user.email);
+    }
+  }, [savedCheckout, user]);
 
   const opStatus = useMemo(() => getOperatorStatus(), []);
 

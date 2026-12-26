@@ -128,6 +128,21 @@ export interface OrderItem {
   imageUrl: string;
 }
 
+export interface OrderEmailRecord {
+  id: number;
+  orderNumber: string;
+  emailType: "order_confirmation_invoice" | "returns_refunds_warranty";
+  fromAddress: string;
+  toAddress: string;
+  subject: string;
+  textBody: string;
+  htmlBody: string;
+  deliveryStatus: string;
+  deliveryProvider: string;
+  providerMessageId: string | null;
+  createdAt: string;
+}
+
 export interface OrderRecord {
   orderNumber: string;
   status: string;
@@ -160,6 +175,7 @@ export interface OrderRecord {
   total: number;
   pointsEarned: number;
   items: OrderItem[];
+  emails?: OrderEmailRecord[];
   createdAt: string;
 }
 
@@ -197,4 +213,42 @@ export interface AccountOverview {
   browsingHistory: Array<Product & { viewedAt: string }>;
   pointTransactions: PointTransaction[];
   savedCheckout: SavedCheckoutProfile | null;
+}
+
+export interface SafetyNotice {
+  id: string;
+  category: string;
+  severity: "info" | "advisory" | "recall";
+  title: string;
+  targetProducts: string;
+  summary: string;
+  details: string;
+  publishedAt: string;
+  status: string;
+}
+
+export interface BoardPost {
+  id: number;
+  category: string;
+  title: string;
+  body: string;
+  authorName: string;
+  authorRole: string;
+  isOfficial: boolean;
+  isPinned: boolean;
+  status: "open" | "answered" | "resolved";
+  upvotes: number;
+  reportCount: number;
+  replyCount: number;
+  createdAt: string;
+}
+
+export interface BoardReply {
+  id: number;
+  postId: number;
+  authorName: string;
+  authorRole: string;
+  isOfficial: boolean;
+  body: string;
+  createdAt: string;
 }

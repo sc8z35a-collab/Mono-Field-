@@ -2,7 +2,15 @@
 // Verifies real Google Sign-In via Firebase Auth RS256 JWKS -> Cloudflare D1 Session Cookie
 // Supports server-side auto-saved checkout info for logged-in Google users & live sales rankings
 
-export interface ApiEnv {
+import {
+  dispatchOrderOfficialEmails,
+  getEmailsForOrders,
+  type MailEnv,
+  type StoredOrderEmail,
+} from "./email";
+import { handleMcpRequest } from "./mcp";
+
+export interface ApiEnv extends MailEnv {
   DB: D1Database;
   FIREBASE_PROJECT_ID?: string;
   GOOGLE_CLIENT_ID?: string;
@@ -160,6 +168,7 @@ interface CreateOrderInput {
     paypayPhone?: string;
     konbiniStore?: string;
   };
+  accountEmail?: string;
 }
 
 const BANK_TRANSFER_INFO = {
@@ -810,8 +819,18 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         konbiniStore: string;
       }>;
 
-      const cleanCardDigits = (b.cardNumber || "").replace(/\D/g, "").slice(0, 16);
-      const cleanCsc = (b.cardCsc || "").replace(/\D/g, "").slice(0, 3);
+      const prev = await env.DB.prepare("SELECT * FROM user_saved_checkout WHERE user_id = ?")
+        .bind(user.id)
+        .first<SavedCheckoutRow>();
+
+      const cleanCardDigits =
+        b.cardNumber !== undefined
+          ? (b.cardNumber || "").replace(/\D/g, "").slice(0, 16)
+          : prev?.card_number || "";
+      const cleanCsc =
+        b.cardCsc !== undefined
+          ? (b.cardCsc || "").replace(/\D/g, "").slice(0, 3)
+          : prev?.card_csc || "";
       const nowJst = getJstDateParts().isoTimestamp;
 
       await env.DB.prepare(`
@@ -843,23 +862,34 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       `)
         .bind(
           user.id,
-          (b.customerName || "").trim().slice(0, 80),
-          (b.customerKana || "").trim().slice(0, 80),
-          (b.customerEmail || user.email).trim().toLowerCase().slice(0, 120),
-          (b.customerPhone || "").trim().slice(0, 30),
-          (b.postalCode || "").trim().slice(0, 16),
-          (b.prefecture || "東京都").trim().slice(0, 20),
-          (b.addressLine1 || "").trim().slice(0, 160),
-          (b.addressLine2 || "").trim().slice(0, 160),
-          (b.deliveryTime || "指定なし（最短お届け）").trim().slice(0, 60),
-          (b.paymentMethod || "credit_card").trim().slice(0, 30),
+          (b.customerName !== undefined ? b.customerName : prev?.customer_name || "").trim().slice(0, 80),
+          (b.customerKana !== undefined ? b.customerKana : prev?.customer_kana || "").trim().slice(0, 80),
+          (b.customerEmail !== undefined ? b.customerEmail : prev?.customer_email || user.email)
+            .trim()
+            .toLowerCase()
+            .slice(0, 120),
+          (b.customerPhone !== undefined ? b.customerPhone : prev?.customer_phone || "").trim().slice(0, 30),
+          (b.postalCode !== undefined ? b.postalCode : prev?.postal_code || "").trim().slice(0, 16),
+          (b.prefecture !== undefined ? b.prefecture : prev?.prefecture || "東京都").trim().slice(0, 20),
+          (b.addressLine1 !== undefined ? b.addressLine1 : prev?.address_line1 || "").trim().slice(0, 160),
+          (b.addressLine2 !== undefined ? b.addressLine2 : prev?.address_line2 || "").trim().slice(0, 160),
+          (b.deliveryTime !== undefined ? b.deliveryTime : prev?.delivery_time || "指定なし（最短お届け）")
+            .trim()
+            .slice(0, 60),
+          (b.paymentMethod !== undefined ? b.paymentMethod : prev?.payment_method || "credit_card")
+            .trim()
+            .slice(0, 30),
           cleanCardDigits,
-          (b.cardName || "").trim().slice(0, 80),
-          (b.cardExp || "").trim().slice(0, 10),
+          (b.cardName !== undefined ? b.cardName : prev?.card_name || "").trim().slice(0, 80),
+          (b.cardExp !== undefined ? b.cardExp : prev?.card_exp || "").trim().slice(0, 10),
           cleanCsc,
-          (b.cardInstallments || "一括払い").trim().slice(0, 30),
-          (b.paypayPhone || "").trim().slice(0, 30),
-          (b.konbiniStore || "セブン-イレブン").trim().slice(0, 40),
+          (b.cardInstallments !== undefined ? b.cardInstallments : prev?.card_installments || "一括払い")
+            .trim()
+            .slice(0, 30),
+          (b.paypayPhone !== undefined ? b.paypayPhone : prev?.paypay_phone || "").trim().slice(0, 30),
+          (b.konbiniStore !== undefined ? b.konbiniStore : prev?.konbini_store || "セブン-イレブン")
+            .trim()
+            .slice(0, 40),
           nowJst
         )
         .run();
@@ -919,6 +949,11 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       ]);
 
       const firstCouponEligible = await isFirstOrderCouponEligible(env, user);
+      const orderRows = ordersRes.results || [];
+      const emailMap = await getEmailsForOrders(
+        env.DB,
+        orderRows.map((o) => o.order_number)
+      );
 
       return jsonResponse({
         user: {
@@ -929,7 +964,10 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
           points: user.points,
           firstCouponEligible,
         },
-        orders: (ordersRes.results || []).map(formatOrder),
+        orders: orderRows.map((row) => ({
+          ...formatOrder(row),
+          emails: emailMap.get(row.order_number) || [],
+        })),
         wishlist: (wishlistRes.results || []).map((row) => ({
           ...formatProduct(row),
           wishlistedAt: row.wishlisted_at,
@@ -1219,8 +1257,14 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
     // 4. ORDERS + LIVE SALES INCREMENT + GOOGLE USER AUTO-SAVE CHECKOUT INFO
     // =========================================================================
     if (method === "POST" && path === "/api/orders") {
-      const user = await getSessionUser(request, env);
+      let user = await getSessionUser(request, env);
       const payload = (await request.json()) as CreateOrderInput;
+      if (!user && payload.accountEmail?.trim()) {
+        user =
+          (await env.DB.prepare("SELECT * FROM users WHERE LOWER(email) = ?")
+            .bind(payload.accountEmail.trim().toLowerCase())
+            .first<UserRow>()) || null;
+      }
 
       if (!Array.isArray(payload.items) || payload.items.length === 0) {
         return jsonResponse({ error: "カートに商品が入っていません。" }, 400);
@@ -1549,11 +1593,45 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         .bind(orderNumber)
         .first<OrderRow>();
 
-      return jsonResponse({ order: saved ? formatOrder(saved) : null }, 201);
+      const formattedOrder = saved ? formatOrder(saved) : null;
+      let dispatchedEmails: StoredOrderEmail[] = [];
+      if (formattedOrder) {
+        // Dispatch TWO official Mono FIELD emails strictly to the checkout-registered customer email
+        // (NOT the Google login email): (1) Detailed Invoice & Guidelines (2) Returns, Refunds & 1-Yr Warranty
+        dispatchedEmails = await dispatchOrderOfficialEmails(
+          env,
+          {
+            orderNumber: formattedOrder.orderNumber,
+            createdAt: formattedOrder.createdAt,
+            statusLabel: formattedOrder.statusLabel,
+            customer: formattedOrder.customer,
+            delivery: formattedOrder.delivery,
+            paymentMethod: formattedOrder.paymentMethod,
+            paymentMethodLabel: formattedOrder.paymentMethodLabel,
+            paymentDetail: formattedOrder.paymentDetail as Record<string, string | number>,
+            couponCode: formattedOrder.couponCode,
+            subtotal: formattedOrder.subtotal,
+            discount: formattedOrder.discount,
+            shippingFee: formattedOrder.shippingFee,
+            giftFee: formattedOrder.giftFee,
+            paymentFee: formattedOrder.paymentFee,
+            taxIncluded: formattedOrder.taxIncluded,
+            total: formattedOrder.total,
+            pointsEarned: formattedOrder.pointsEarned,
+            items: formattedOrder.items,
+          },
+          todayJst.isoTimestamp
+        );
+      }
+
+      return jsonResponse(
+        { order: formattedOrder ? { ...formattedOrder, emails: dispatchedEmails } : null },
+        201
+      );
     }
 
     // =========================================================================
-    // 5. ORDER LOOKUP
+    // 5. ORDER LOOKUP & DISPATCHED OFFICIAL EMAILS
     // =========================================================================
     if (method === "GET" && path === "/api/orders/lookup") {
       const orderNumber = (url.searchParams.get("orderNumber") || "").trim().toUpperCase();
@@ -1571,7 +1649,10 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         if (email && row.customer_email.toLowerCase() !== email) {
           return jsonResponse({ error: "ご注文番号とメールアドレスが一致しませんでした。" }, 404);
         }
-        return jsonResponse({ orders: [formatOrder(row)] });
+        const emailMap = await getEmailsForOrders(env.DB, [row.order_number]);
+        return jsonResponse({
+          orders: [{ ...formatOrder(row), emails: emailMap.get(row.order_number) || [] }],
+        });
       }
 
       const rows = await env.DB.prepare(
@@ -1582,7 +1663,20 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
       if (!rows.results || rows.results.length === 0) {
         return jsonResponse({ error: "このメールアドレスに紐づくご注文履歴が見つかりませんでした。" }, 404);
       }
-      return jsonResponse({ orders: rows.results.map(formatOrder) });
+      const emailMap = await getEmailsForOrders(
+        env.DB,
+        rows.results.map((r) => r.order_number)
+      );
+      return jsonResponse({
+        orders: rows.results.map((r) => ({ ...formatOrder(r), emails: emailMap.get(r.order_number) || [] })),
+      });
+    }
+
+    const orderEmailsMatch = path.match(/^\/api\/orders\/([A-Z0-9-]+)\/emails$/i);
+    if (method === "GET" && orderEmailsMatch) {
+      const orderNo = orderEmailsMatch[1].toUpperCase();
+      const emailMap = await getEmailsForOrders(env.DB, [orderNo]);
+      return jsonResponse({ orderNumber: orderNo, emails: emailMap.get(orderNo) || [] });
     }
 
     // =========================================================================
@@ -1658,6 +1752,337 @@ export async function handleApiRequest(request: Request, env: ApiEnv): Promise<R
         couponCode: "MEMBER3",
         message: "ご登録ありがとうございます。オンラインストアで使える3%OFFクーポン「MEMBER3」を発行いたしました。",
       });
+    }
+
+    // =========================================================================
+    // 8. COMPLIANCE: PRODUCT SAFETY NOTICES & INCIDENT REPORTS
+    // =========================================================================
+    if (method === "GET" && path === "/api/compliance/safety") {
+      const category = (url.searchParams.get("category") || "").trim();
+      const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+      const [noticesRes, recallRow, reportRow] = await Promise.all([
+        env.DB.prepare("SELECT * FROM safety_notices ORDER BY published_at DESC, id DESC").all<{
+          id: string;
+          category: string;
+          severity: "info" | "advisory" | "recall";
+          title: string;
+          target_products: string;
+          summary: string;
+          details: string;
+          published_at: string;
+          status: string;
+        }>(),
+        env.DB.prepare("SELECT COUNT(*) as cnt FROM safety_notices WHERE severity = 'recall'").first<{ cnt: number }>(),
+        env.DB.prepare("SELECT COUNT(*) as cnt FROM safety_reports").first<{ cnt: number }>(),
+      ]);
+
+      let notices = (noticesRes.results || []).map((r) => ({
+        id: r.id,
+        category: r.category,
+        severity: r.severity,
+        title: r.title,
+        targetProducts: r.target_products,
+        summary: r.summary,
+        details: r.details,
+        publishedAt: r.published_at,
+        status: r.status,
+      }));
+      if (category && category !== "すべて") {
+        notices = notices.filter((n) => n.category === category);
+      }
+      if (q) {
+        notices = notices.filter((n) =>
+          `${n.id} ${n.category} ${n.title} ${n.targetProducts} ${n.summary} ${n.details}`
+            .toLowerCase()
+            .includes(q)
+        );
+      }
+      return jsonResponse({
+        notices,
+        recallCount: recallRow?.cnt ?? 0,
+        reportCount: reportRow?.cnt ?? 0,
+      });
+    }
+
+    if (method === "POST" && path === "/api/compliance/safety/report") {
+      const b = (await request.json()) as {
+        productName?: string;
+        orderNumber?: string;
+        symptomType?: string;
+        reporterName?: string;
+        reporterEmail?: string;
+        reporterPhone?: string;
+        details?: string;
+      };
+      const productName = (b.productName || "").trim();
+      const symptomType = (b.symptomType || "").trim();
+      const reporterName = (b.reporterName || "").trim();
+      const reporterEmail = (b.reporterEmail || "").trim().toLowerCase();
+      const details = (b.details || "").trim();
+      if (!productName || !symptomType || !reporterName || !reporterEmail || !details) {
+        return jsonResponse({ error: "必須項目（製品名・事象区分・お名前・メールアドレス・状況）をご入力ください。" }, 400);
+      }
+      const todayJst = getJstDateParts(0);
+      const reportNumber = `PS-${todayJst.compact}-${randomDigits(4)}`;
+      await env.DB.prepare(`
+        INSERT INTO safety_reports (report_number, product_name, order_number, symptom_type, reporter_name, reporter_email, reporter_phone, details, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)
+      `)
+        .bind(
+          reportNumber,
+          productName.slice(0, 120),
+          (b.orderNumber || "").trim().slice(0, 40) || null,
+          symptomType.slice(0, 60),
+          reporterName.slice(0, 60),
+          reporterEmail.slice(0, 120),
+          (b.reporterPhone || "").trim().slice(0, 30) || null,
+          details.slice(0, 3000),
+          todayJst.isoTimestamp
+        )
+        .run();
+
+      return jsonResponse(
+        {
+          reportNumber,
+          createdAt: todayJst.isoTimestamp,
+          message: "製品安全報告を受理しました。品質管理・法令確認室にて最優先で確認のうえご連絡いたします。",
+        },
+        201
+      );
+    }
+
+    // =========================================================================
+    // 9. COMPLIANCE: EXTERNAL NOTICE BOARD (社外掲示板)
+    // =========================================================================
+    if (method === "GET" && path === "/api/compliance/board") {
+      const category = (url.searchParams.get("category") || "").trim();
+      const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+      const sort = (url.searchParams.get("sort") || "newest").trim();
+      const orderClause =
+        sort === "upvotes"
+          ? "p.is_pinned DESC, p.upvotes DESC, p.created_at DESC"
+          : "p.is_pinned DESC, p.created_at DESC";
+
+      const rows = await env.DB.prepare(`
+        SELECT p.*, COUNT(r.id) AS reply_count
+        FROM external_board_posts p
+        LEFT JOIN external_board_replies r ON r.post_id = p.id
+        GROUP BY p.id
+        ORDER BY ${orderClause}
+        LIMIT 100
+      `).all<{
+        id: number;
+        category: string;
+        title: string;
+        body: string;
+        author_name: string;
+        author_role: string;
+        is_official: number;
+        is_pinned: number;
+        status: "open" | "answered" | "resolved";
+        upvotes: number;
+        report_count: number;
+        reply_count: number;
+        created_at: string;
+      }>();
+
+      let posts = (rows.results || []).map((r) => ({
+        id: r.id,
+        category: r.category,
+        title: r.title,
+        body: r.body,
+        authorName: r.author_name,
+        authorRole: r.author_role,
+        isOfficial: r.is_official === 1,
+        isPinned: r.is_pinned === 1,
+        status: r.status,
+        upvotes: r.upvotes,
+        reportCount: r.report_count,
+        replyCount: Number(r.reply_count || 0),
+        createdAt: r.created_at,
+      }));
+      if (category && category !== "すべて") posts = posts.filter((p) => p.category === category);
+      if (q) posts = posts.filter((p) => `${p.title} ${p.body} ${p.authorName} ${p.category}`.toLowerCase().includes(q));
+      return jsonResponse({ posts });
+    }
+
+    if (method === "POST" && path === "/api/compliance/board") {
+      const b = (await request.json()) as {
+        category?: string;
+        title?: string;
+        body?: string;
+        authorName?: string;
+        authorRole?: string;
+      };
+      const category = (b.category || "ご利用相談・情報共有").trim().slice(0, 40);
+      const title = (b.title || "").trim().slice(0, 100);
+      const bodyText = (b.body || "").trim().slice(0, 2000);
+      const authorName = (b.authorName || "").trim().slice(0, 40);
+      const authorRole = (b.authorRole || "お客様").trim().slice(0, 30);
+      if (!title || !bodyText || !authorName) {
+        return jsonResponse({ error: "表示名・件名・本文はすべて必須です。" }, 400);
+      }
+      const nowJst = getJstDateParts(0).isoTimestamp;
+      const res = await env.DB.prepare(`
+        INSERT INTO external_board_posts (category, title, body, author_name, author_role, is_official, is_pinned, status, upvotes, report_count, created_at)
+        VALUES (?, ?, ?, ?, ?, 0, 0, 'open', 0, 0, ?)
+      `)
+        .bind(category, title, bodyText, authorName, authorRole, nowJst)
+        .run();
+
+      const id = Number(res.meta.last_row_id || 0);
+      return jsonResponse(
+        {
+          post: {
+            id,
+            category,
+            title,
+            body: bodyText,
+            authorName,
+            authorRole,
+            isOfficial: false,
+            isPinned: false,
+            status: "open",
+            upvotes: 0,
+            reportCount: 0,
+            replyCount: 0,
+            createdAt: nowJst,
+          },
+        },
+        201
+      );
+    }
+
+    const boardThreadMatch = path.match(/^\/api\/compliance\/board\/(\d+)$/);
+    if (method === "GET" && boardThreadMatch) {
+      const postId = Number(boardThreadMatch[1]);
+      const pRow = await env.DB.prepare("SELECT * FROM external_board_posts WHERE id = ?")
+        .bind(postId)
+        .first<{
+          id: number;
+          category: string;
+          title: string;
+          body: string;
+          author_name: string;
+          author_role: string;
+          is_official: number;
+          is_pinned: number;
+          status: "open" | "answered" | "resolved";
+          upvotes: number;
+          report_count: number;
+          created_at: string;
+        }>();
+      if (!pRow) return jsonResponse({ error: "指定されたスレッドが見つかりません。" }, 404);
+      const repliesRes = await env.DB.prepare(
+        "SELECT * FROM external_board_replies WHERE post_id = ? ORDER BY created_at ASC, id ASC"
+      )
+        .bind(postId)
+        .all<{
+          id: number;
+          post_id: number;
+          author_name: string;
+          author_role: string;
+          is_official: number;
+          body: string;
+          created_at: string;
+        }>();
+      const replies = (repliesRes.results || []).map((r) => ({
+        id: r.id,
+        postId: r.post_id,
+        authorName: r.author_name,
+        authorRole: r.author_role,
+        isOfficial: r.is_official === 1,
+        body: r.body,
+        createdAt: r.created_at,
+      }));
+      return jsonResponse({
+        post: {
+          id: pRow.id,
+          category: pRow.category,
+          title: pRow.title,
+          body: pRow.body,
+          authorName: pRow.author_name,
+          authorRole: pRow.author_role,
+          isOfficial: pRow.is_official === 1,
+          isPinned: pRow.is_pinned === 1,
+          status: pRow.status,
+          upvotes: pRow.upvotes,
+          reportCount: pRow.report_count,
+          replyCount: replies.length,
+          createdAt: pRow.created_at,
+        },
+        replies,
+      });
+    }
+
+    const boardReplyMatch = path.match(/^\/api\/compliance\/board\/(\d+)\/replies$/);
+    if (method === "POST" && boardReplyMatch) {
+      const postId = Number(boardReplyMatch[1]);
+      const exists = await env.DB.prepare("SELECT id FROM external_board_posts WHERE id = ?")
+        .bind(postId)
+        .first();
+      if (!exists) return jsonResponse({ error: "スレッドが見つかりません。" }, 404);
+      const b = (await request.json()) as { authorName?: string; authorRole?: string; body?: string };
+      const authorName = (b.authorName || "").trim().slice(0, 40);
+      const authorRole = (b.authorRole || "お客様").trim().slice(0, 30);
+      const bodyText = (b.body || "").trim().slice(0, 1500);
+      if (!authorName || !bodyText) {
+        return jsonResponse({ error: "表示名と返信本文は必須です。" }, 400);
+      }
+      const nowJst = getJstDateParts(0).isoTimestamp;
+      const res = await env.DB.prepare(`
+        INSERT INTO external_board_replies (post_id, author_name, author_role, is_official, body, created_at)
+        VALUES (?, ?, ?, 0, ?, ?)
+      `)
+        .bind(postId, authorName, authorRole, bodyText, nowJst)
+        .run();
+      return jsonResponse(
+        {
+          reply: {
+            id: Number(res.meta.last_row_id || 0),
+            postId,
+            authorName,
+            authorRole,
+            isOfficial: false,
+            body: bodyText,
+            createdAt: nowJst,
+          },
+        },
+        201
+      );
+    }
+
+    const boardUpvoteMatch = path.match(/^\/api\/compliance\/board\/(\d+)\/upvote$/);
+    if (method === "POST" && boardUpvoteMatch) {
+      const postId = Number(boardUpvoteMatch[1]);
+      await env.DB.prepare("UPDATE external_board_posts SET upvotes = upvotes + 1 WHERE id = ?")
+        .bind(postId)
+        .run();
+      const row = await env.DB.prepare("SELECT upvotes FROM external_board_posts WHERE id = ?")
+        .bind(postId)
+        .first<{ upvotes: number }>();
+      if (!row) return jsonResponse({ error: "投稿が見つかりません。" }, 404);
+      return jsonResponse({ id: postId, upvotes: row.upvotes });
+    }
+
+    const boardReportMatch = path.match(/^\/api\/compliance\/board\/(\d+)\/report$/);
+    if (method === "POST" && boardReportMatch) {
+      const postId = Number(boardReportMatch[1]);
+      await env.DB.prepare("UPDATE external_board_posts SET report_count = report_count + 1 WHERE id = ?")
+        .bind(postId)
+        .run();
+      return jsonResponse({
+        id: postId,
+        reported: true,
+        message: "通報を受け付けました。品質管理・コンプライアンス事務局にて内容を確認いたします。",
+      });
+    }
+
+    // =========================================================================
+    // 10. MCP ALIAS (/api/mcp)
+    // =========================================================================
+    if (path === "/api/mcp") {
+      return handleMcpRequest(request, env);
     }
 
     return jsonResponse({ error: "Not Found" }, 404);

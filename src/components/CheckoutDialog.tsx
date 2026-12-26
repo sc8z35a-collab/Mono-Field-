@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { COMPANY } from "../data/companyAndLegal";
-import { createOrder, fetchSavedCheckoutApi, validateCoupon } from "../lib/api";
+import { createOrder, fetchSavedCheckoutApi, saveCheckoutProfileApi, validateCoupon } from "../lib/api";
 import {
   DELIVERY_TIME_SLOTS,
   JAPAN_PREFECTURES,
@@ -30,6 +30,7 @@ interface CheckoutDialogProps {
   onClose: () => void;
   onApplyCoupon: (coupon: CouponResult | null) => void;
   onOrderComplete: (order: OrderRecord) => void;
+  onSavedCheckoutChanged?: (profile: SavedCheckoutProfile | null) => void;
   onNavigateLegal: (path: string) => void;
 }
 
@@ -46,6 +47,7 @@ export function CheckoutDialog({
   onClose,
   onApplyCoupon,
   onOrderComplete,
+  onSavedCheckoutChanged,
   onNavigateLegal,
 }: CheckoutDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -186,6 +188,25 @@ export function CheckoutDialog({
     if (!e.currentTarget.checkValidity()) {
       e.currentTarget.reportValidity();
       return;
+    }
+    if (user) {
+      saveCheckoutProfileApi({
+        customerName: name.trim(),
+        customerKana: kana.trim(),
+        customerEmail: email.trim().toLowerCase(),
+        customerPhone: phone.trim(),
+        postalCode: postalCode.trim(),
+        prefecture,
+        addressLine1: addressLine1.trim(),
+        addressLine2: addressLine2.trim(),
+        deliveryTime,
+      })
+        .then((res) => {
+          if (res.savedCheckout && onSavedCheckoutChanged) {
+            onSavedCheckoutChanged(res.savedCheckout);
+          }
+        })
+        .catch(() => {});
     }
     setStep(2);
     // If logged in with a saved card, keep it immediately ready without re-entry;
@@ -434,9 +455,11 @@ export function CheckoutDialog({
 
                     <div className="field">
                       <label htmlFor="co-email">
-                        メールアドレス <span className="req-badge">必須</span>
+                        メールアドレス（購入時登録メール） <span className="req-badge">必須</span>
                       </label>
-                      <span id="co-email-hint" className="field-hint">注文確認・発送通知の送付先</span>
+                      <span id="co-email-hint" className="field-hint">
+                        ログイン用ではなく、こちら宛に「詳細明細書・ガイドライン」と「返品・返金案内」の2通が届きます
+                      </span>
                       <input
                         id="co-email"
                         name="email"

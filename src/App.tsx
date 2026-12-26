@@ -4,6 +4,7 @@ import { CheckoutDialog } from "./components/CheckoutDialog";
 import { CookieDialog, type CookiePrefs } from "./components/CookieDialog";
 import { Footer } from "./components/Footer";
 import { Header } from "./components/Header";
+import { MuseWorkspace } from "./components/MuseWorkspace";
 import {
   fetchAuthMe,
   fetchProducts,
@@ -16,9 +17,12 @@ import {
 import { initModernWebEnhancements } from "./lib/formA11y";
 import { AccountPage } from "./pages/AccountPage";
 import { CompanyPage } from "./pages/CompanyPage";
+import { ExternalBoardPage } from "./pages/ExternalBoardPage";
 import { LegalPages, type LegalSlug } from "./pages/LegalPages";
+import { MuseAndMcpPage } from "./pages/MuseAndMcpPage";
 import { OrdersPage } from "./pages/OrdersPage";
 import { ProductDetailPage } from "./pages/ProductDetailPage";
+import { ProductSafetyPage } from "./pages/ProductSafetyPage";
 import { RankingPage } from "./pages/RankingPage";
 import { StorefrontPage } from "./pages/StorefrontPage";
 import { SupportPage } from "./pages/SupportPage";
@@ -37,6 +41,7 @@ const COUPONS_STORAGE_KEY = "monofield_coupons_v1";
 const RECENT_ORDERS_KEY = "monofield_recent_orders_v1";
 const COOKIE_PREFS_KEY = "monofield_cookie_prefs_v1";
 const FIRST_COUPON_USED_KEY = "monofield_first150_used_v1";
+const MUSE_MODE_STORAGE_KEY = "monofield_muse_mode_v1";
 const MAX_ITEM_QTY = 5;
 
 function readStorage<T>(key: string, fallback: T): T {
@@ -48,10 +53,26 @@ function readStorage<T>(key: string, fallback: T): T {
   }
 }
 
+function detectInitialMuseMode(): boolean {
+  try {
+    const qs = new URLSearchParams(window.location.search);
+    if (qs.get("muse") === "1" || qs.get("mode") === "muse") return true;
+    if (qs.get("muse") === "0") return false;
+    return readStorage<boolean>(MUSE_MODE_STORAGE_KEY, false);
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [path, setPath] = useState<string>(() => window.location.pathname || "/");
   const [products, setProducts] = useState<Product[]>([]);
   const [loadingProducts, setLoadingProducts] = useState(true);
+  const [museMode, setMuseMode] = useState<boolean>(detectInitialMuseMode);
+
+  // Header global search bridge
+  const [globalQuery, setGlobalQuery] = useState("");
+  const [globalCategory, setGlobalCategory] = useState("すべて");
 
   // Google Auth (Firebase Auth -> D1 Session) & Account State
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -88,6 +109,15 @@ export function App() {
   const showToast = useCallback((msg: string) => {
     setToast(msg);
   }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.museMode = museMode ? "on" : "off";
+    try {
+      localStorage.setItem(MUSE_MODE_STORAGE_KEY, JSON.stringify(museMode));
+    } catch {
+      // ignore
+    }
+  }, [museMode]);
 
   useEffect(() => {
     if (!toast) return;
@@ -127,7 +157,7 @@ export function App() {
     try {
       localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(cart));
     } catch {
-      // ignore storage quota errors
+      // ignore
     }
   }, [cart]);
 
@@ -156,7 +186,12 @@ export function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  // Precompute overall & category sales ranks for PDP badges
+  const allCategoryNames = useMemo(() => {
+    const set = new Set<string>(["すべて"]);
+    for (const p of products) set.add(p.category);
+    return Array.from(set);
+  }, [products]);
+
   const rankLookup = useMemo(() => {
     const sorted = [...products].sort(
       (a, b) => b.salesCount - a.salesCount || b.avgRating - a.avgRating || a.sortOrder - b.sortOrder
@@ -173,24 +208,30 @@ export function App() {
     return { overall, category };
   }, [products]);
 
-  // Keep page <title> accurately synchronized per route
   useEffect(() => {
+    if (museMode) {
+      document.title = "Mono FIELD [Museモード — 低トークン操作UI]";
+      return;
+    }
     if (path === "/") document.title = "Mono FIELD | 公式オンラインストア";
     else if (path === "/ranking") document.title = "売上ランキング | Mono FIELD";
+    else if (path === "/compliance/safety") document.title = "製品安全への取り組み | Mono FIELD";
+    else if (path === "/compliance/board") document.title = "社外掲示板（公開ボード） | Mono FIELD";
+    else if (path === "/muse") document.title = "Museモード・MCPサーバー接続ガイド | Mono FIELD";
     else if (path.startsWith("/products/")) {
       const id = path.replace("/products/", "");
       const found = products.find((p) => p.id === id);
       document.title = found ? `${found.name} | Mono FIELD` : "商品詳細 | Mono FIELD";
     } else if (path === "/company") document.title = "会社概要・運営体制 | 株式会社Mono FIELD";
     else if (path === "/support") document.title = "ヘルプセンター・お客様サポート | Mono FIELD";
-    else if (path === "/orders") document.title = "ご注文照会・適格領収書 | Mono FIELD";
+    else if (path === "/orders") document.title = "ご注文照会・公式メール・領収書 | Mono FIELD";
     else if (path === "/account") document.title = "マイページ（Googleアカウント連携） | Mono FIELD";
     else if (path === "/legal/tokushoho") document.title = "特定商取引法に基づく表記 | Mono FIELD";
     else if (path === "/legal/terms") document.title = "ご利用規約 | Mono FIELD";
     else if (path === "/legal/privacy") document.title = "プライバシーポリシー | Mono FIELD";
-    else if (path === "/legal/returns") document.title = "返品・交換・1年間店舗保証 | Mono FIELD";
+    else if (path === "/legal/returns") document.title = "返品・交換・返金・1年間店舗保証 | Mono FIELD";
     else if (path === "/legal/shipping") document.title = "ご利用ガイド（配送・決済・クーポン） | Mono FIELD";
-  }, [path, products]);
+  }, [path, products, museMode]);
 
   const navigate = useCallback((nextUrl: string) => {
     const [nextPath, hash] = nextUrl.split("#");
@@ -206,6 +247,27 @@ export function App() {
     }
   }, []);
 
+  const handleToggleMuseMode = (next: boolean) => {
+    setMuseMode(next);
+    const url = new URL(window.location.href);
+    if (next) url.searchParams.set("muse", "1");
+    else url.searchParams.delete("muse");
+    window.history.replaceState({}, "", url.pathname + url.search);
+    showToast(next ? "Museモード（超軽量・低トークンUI）を有効にしました。" : "通常の通販UIへ戻しました。");
+  };
+
+  const handleHeaderSearch = (q: string, cat: string) => {
+    setGlobalQuery(q);
+    setGlobalCategory(cat);
+    if (path !== "/") {
+      navigate("/#collection");
+    } else {
+      window.setTimeout(() => {
+        document.getElementById("collection")?.scrollIntoView({ behavior: "smooth" });
+      }, 60);
+    }
+  };
+
   const handleGoogleLogin = async () => {
     if (authBusy) return;
     setAuthBusy(true);
@@ -218,7 +280,7 @@ export function App() {
         setWishlistIds(result.authMe.wishlistIds || []);
         setServerFirstEligible(result.authMe.firstCouponEligible);
         setSavedCheckout(result.authMe.savedCheckout || null);
-        showToast(`${result.authMe.user.name} 様のGoogleアカウントでログインしました。`);
+        showToast(`${result.authMe.user.name} 様のGoogleアカウントでログインしました。保存済み個人情報が自動反映されます。`);
       } else if (result.error) {
         setAuthError(result.error);
         setNeedsStandaloneAuth(Boolean(result.needsStandaloneBrowser));
@@ -300,7 +362,7 @@ export function App() {
         },
       ];
     });
-    if (openCartAfter) {
+    if (openCartAfter && !museMode) {
       setCartOpen(true);
     } else {
       showToast(`「${product.name}」をカートに追加しました。`);
@@ -355,6 +417,28 @@ export function App() {
     showToast("Cookie設定を保存しました。");
   };
 
+  // Ultra-low-token, Accessibility-Tree-optimized Muse Mode Workspace
+  if (museMode) {
+    return (
+      <MuseWorkspace
+        products={products}
+        cart={cart}
+        user={user}
+        savedCheckout={savedCheckout}
+        firstCouponEligible={firstCouponEligible}
+        onExitMuseMode={() => handleToggleMuseMode(false)}
+        onGoogleLogin={handleGoogleLogin}
+        onLogout={handleLogout}
+        onAddToCart={handleAddToCart}
+        onUpdateCartQty={handleUpdateCartQty}
+        onRemoveCartItem={handleRemoveCartItem}
+        onOrderComplete={handleOrderComplete}
+        onSavedCheckoutChanged={setSavedCheckout}
+        onNavigate={navigate}
+      />
+    );
+  }
+
   const cartCount = cart.reduce((s, i) => s + i.quantity, 0);
 
   const renderPage = () => {
@@ -367,6 +451,21 @@ export function App() {
           onNavigate={navigate}
           onAddToCart={handleAddToCart}
           onBuyNow={handleBuyNow}
+        />
+      );
+    }
+    if (path === "/compliance/safety") {
+      return <ProductSafetyPage user={user} savedCheckout={savedCheckout} onNavigate={navigate} />;
+    }
+    if (path === "/compliance/board") {
+      return <ExternalBoardPage user={user} savedCheckout={savedCheckout} onNavigate={navigate} />;
+    }
+    if (path === "/muse") {
+      return (
+        <MuseAndMcpPage
+          museMode={museMode}
+          onToggleMuseMode={handleToggleMuseMode}
+          onNavigate={navigate}
         />
       );
     }
@@ -405,7 +504,7 @@ export function App() {
       );
     }
     if (path === "/company") return <CompanyPage onNavigate={navigate} />;
-    if (path === "/support") return <SupportPage onNavigate={navigate} />;
+    if (path === "/support") return <SupportPage user={user} savedCheckout={savedCheckout} onNavigate={navigate} />;
     if (path === "/orders") return <OrdersPage recentOrders={recentOrders} onNavigate={navigate} />;
     if (path.startsWith("/legal/")) {
       const rawSlug = path.replace("/legal/", "").replace(/\/$/, "");
@@ -422,8 +521,11 @@ export function App() {
         acquiredCoupons={acquiredCoupons}
         wishlistIds={wishlistIds}
         firstCouponEligible={firstCouponEligible}
+        externalQuery={globalQuery}
+        externalCategory={globalCategory}
         onAcquireCoupon={handleAcquireCoupon}
         onToggleWishlist={handleToggleWishlist}
+        onToggleMuseMode={handleToggleMuseMode}
         onNavigate={navigate}
         onAddToCart={handleAddToCart}
         onBuyNow={handleBuyNow}
@@ -438,6 +540,12 @@ export function App() {
         cartCount={cartCount}
         wishlistCount={wishlistIds.length}
         user={user}
+        museMode={museMode}
+        searchQuery={globalQuery}
+        searchCategory={globalCategory}
+        categories={allCategoryNames}
+        onSearchSubmit={handleHeaderSearch}
+        onToggleMuseMode={handleToggleMuseMode}
         onNavigate={navigate}
         onOpenCart={() => setCartOpen(true)}
         onGoogleLogin={handleGoogleLogin}
@@ -479,6 +587,7 @@ export function App() {
         onClose={() => setCheckoutOpen(false)}
         onApplyCoupon={setAppliedCoupon}
         onOrderComplete={handleOrderComplete}
+        onSavedCheckoutChanged={setSavedCheckout}
         onNavigateLegal={navigate}
       />
 
@@ -498,15 +607,15 @@ export function App() {
 
       {!cookiePrefs && (
         <aside className="cookie-banner no-print" aria-label="Cookie利用のご案内">
-          <div style={{ fontWeight: 600, color: "var(--ink-primary)", marginBottom: "0.3rem" }}>
+          <div style={{ fontWeight: 700, color: "var(--ink-primary)", marginBottom: "0.25rem" }}>
             Cookieの利用について
           </div>
           <div>
-            当ストアではカート保持・セキュリティ維持および利便性向上のためCookieを使用しています。詳細は{" "}
+            当ストアではカート保持・セキュリティ維持のためCookieを使用しています。詳細は{" "}
             <button
               type="button"
               onClick={() => navigate("/legal/privacy")}
-              style={{ background: "none", border: "none", padding: 0, textDecoration: "underline" }}
+              style={{ background: "none", border: "none", padding: 0, textDecoration: "underline", color: "var(--ec-link)" }}
             >
               プライバシーポリシー
             </button>{" "}
@@ -525,7 +634,7 @@ export function App() {
                 })
               }
             >
-              すべて同意
+              同意して閉じる
             </button>
             <button
               type="button"
